@@ -8914,7 +8914,9 @@ impl Batch {
         let many = spans.len() > FEW;
         if !many {
             let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            let j = crate::watch::journal_read();
+            spans.retain(|(shadow, from, to)| !shadow.nothing_new_with(&j, *from, *to - *from));
+            drop(j);
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
         let ahead = spans.len() > 1 && !crate::watch::journal_kept();
@@ -8925,18 +8927,41 @@ impl Batch {
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         crate::shadow::wide_chunks(spans.len() + due.len(), move |range| {
             let mut skipped = 0u64;
-            for i in range {
-                // The textures first: they are the longer pieces.
-                let Some(i) = i.checked_sub(due.len()) else {
-                    due[i].refresh();
-                    continue;
-                };
-                let (shadow, from, to) = &spans[i];
-                if many && shadow.nothing_new(*from, *to - *from) {
-                    skipped += 1;
-                    continue;
+            if many {
+                let mut dirty: Vec<usize> = Vec::new();
+                {
+                    let j = crate::watch::journal_read();
+                    for i in range {
+                        if i < due.len() {
+                            dirty.push(i);
+                            continue;
+                        }
+                        let (shadow, from, to) = &spans[i - due.len()];
+                        if shadow.nothing_new_with(&j, *from, *to - *from) {
+                            skipped += 1;
+                        } else {
+                            dirty.push(i);
+                        }
+                    }
                 }
-                Self::update(shadow, *from, *to);
+                for i in dirty {
+                    let Some(i) = i.checked_sub(due.len()) else {
+                        due[i].refresh();
+                        continue;
+                    };
+                    let (shadow, from, to) = &spans[i];
+                    Self::update(shadow, *from, *to);
+                }
+            } else {
+                for i in range {
+                    // The textures first: they are the longer pieces.
+                    let Some(i) = i.checked_sub(due.len()) else {
+                        due[i].refresh();
+                        continue;
+                    };
+                    let (shadow, from, to) = &spans[i];
+                    Self::update(shadow, *from, *to);
+                }
             }
             if skipped > 0 {
                 FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
@@ -9063,7 +9088,9 @@ impl Batch {
         if light && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            let j = crate::watch::journal_read();
+            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_with(&j, *from, *to - *from));
+            drop(j);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
         }
@@ -9094,13 +9121,28 @@ impl Batch {
                 let many = refreshes.len() > FEW;
                 crate::shadow::wide_chunks(refreshes.len(), move |range| {
                     let mut skipped = 0u64;
-                    for i in range {
-                        let (shadow, from, to) = &refreshes[i];
-                        if many && shadow.nothing_new(*from, *to - *from) {
-                            skipped += 1;
-                            continue;
+                    if many {
+                        let mut dirty: Vec<usize> = Vec::new();
+                        {
+                            let j = crate::watch::journal_read();
+                            for i in range {
+                                let (shadow, from, to) = &refreshes[i];
+                                if shadow.nothing_new_with(&j, *from, *to - *from) {
+                                    skipped += 1;
+                                } else {
+                                    dirty.push(i);
+                                }
+                            }
                         }
-                        Self::update(shadow, *from, *to);
+                        for i in dirty {
+                            let (shadow, from, to) = &refreshes[i];
+                            Self::update(shadow, *from, *to);
+                        }
+                    } else {
+                        for i in range {
+                            let (shadow, from, to) = &refreshes[i];
+                            Self::update(shadow, *from, *to);
+                        }
                     }
                     if skipped > 0 {
                         FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);

@@ -160,6 +160,39 @@ pub(crate) fn journal_kept() -> bool {
     JOURNAL_KEPT.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Shared read handle to `JOURNAL`, allowing batch callers (`refresh_front`,
+/// `flush`) to check thousands of `nothing_new` spans under one SRWLock
+/// acquisition per chunk instead of bouncing the lock cache line per copy.
+pub(crate) struct JournalRead(std::sync::RwLockReadGuard<'static, Journal>);
+
+pub(crate) fn journal_read() -> JournalRead {
+    JournalRead(journal())
+}
+
+fn merge_ahead(ahead: &mut Vec<(usize, usize)>) {
+    if ahead.len() < 2 {
+        return;
+    }
+    ahead.sort_unstable();
+    let mut write = 0usize;
+    for i in 1..ahead.len() {
+        let (a, b) = ahead[i];
+        if a <= ahead[write].1 {
+            ahead[write].1 = ahead[write].1.max(b);
+        } else {
+            write += 1;
+            ahead[write] = (a, b);
+        }
+    }
+    ahead.truncate(write + 1);
+}
+
+#[inline]
+fn ahead_covers(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let idx = ahead.partition_point(|&(a, _)| a <= first);
+    idx > 0 && ahead[idx - 1].1 >= last
+}
+
 fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
     if let Ok(j) = JOURNAL.try_read() {
         return j;
@@ -377,6 +410,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     note_hot(&written);
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
+    merge_ahead(&mut asked);
     j.ahead = asked;
     let now = j.ahead_asked;
     for (page, parts) in written {
@@ -604,6 +638,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     for (page, parts) in written {
         j.note(page, parts, now);
     }
+    merge_ahead(&mut ahead);
     j.kept = !ahead.is_empty();
     JOURNAL_KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead = ahead;
@@ -782,7 +817,9 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
 /// asked: the submission's asking covers the range, or its blocks are known
 /// by their bits. `false` if something would have to be asked.
-pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+/// [`nothing_new`] using a caller-held [`JournalRead`] guard (one lock per
+/// worker chunk instead of one lock per copy).
+pub(crate) fn nothing_new_in(j: &JournalRead, start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
     let known = published(start, end);
@@ -790,8 +827,8 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
-    let j = journal();
-    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    let j = &*j.0;
+    if !known && !ahead_covers(&j.ahead, first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
@@ -799,6 +836,11 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     };
     (ranged != 0 || taken.iter().all(|&at| at != 0))
         && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+}
+
+pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+    let j = journal_read();
+    nothing_new_in(&j, start, end, base, copied, ranged)
 }
 
 impl Tracked {

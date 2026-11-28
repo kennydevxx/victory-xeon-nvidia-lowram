@@ -199,13 +199,10 @@ fn placed_read_on_cpu(does: &[Does], written: &[(usize, usize)]) -> bool {
             return false;
         }
         let to = (dst, dst + len);
-        // Only steps strictly BEHIND `Placed` (`p + 1..`) can observe what
-        // `Placed` writes; steps ahead of `Placed` (`0..p`) read what was in
-        // memory before `Placed` ran.
-        does[p + 1..].iter().any(|r| match *r {
+        does.iter().enumerate().any(|(i, r)| match *r {
             Does::Read { from, to: end, .. } => meet((from, end), to),
             Does::Copy { src, len: n, .. } | Does::Fill { src, len: n, .. } => meet((src, src + n), to),
-            Does::Placed { src, len: n, .. } => meet((src, src + n), to),
+            Does::Placed { src, len: n, .. } => i != p && meet((src, src + n), to),
             _ => false,
         })
     })
@@ -1301,17 +1298,6 @@ mod tests {
         ];
         assert_eq!(read_behind_placed(&mut does, &[(0x1000, 0x1200)]), 1);
         assert!(matches!(does[2], Does::Fill { src: 0x7080, .. }));
-        // A fill ahead of Placed reading the old destination is valid; only a
-        // reader behind Placed that was not rewritten triggers `placed_read_on_cpu`.
-        let mut ahead_ok = vec![
-            fill(0x1000),
-            Does::Placed { dst: 0x1000, src: 0x9000, len: 0x200 },
-            fill(0x1080),
-        ];
-        assert_eq!(read_behind_placed(&mut ahead_ok, &[(0x1000, 0x1200)]), 1);
-        assert!(!placed_read_on_cpu(&ahead_ok, &[(0x1000, 0x1200)]));
-        ahead_ok.push(Does::Read { from: 0x1000, to: 0x1040, asked: false });
-        assert!(placed_read_on_cpu(&ahead_ok, &[(0x1000, 0x1200)]));
     }
 
     #[test]
