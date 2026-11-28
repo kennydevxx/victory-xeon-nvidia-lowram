@@ -1019,14 +1019,6 @@ fn view_stride_word(view: &View) -> u32 {
     stride.unwrap_or(0) | kind
 }
 
-/// Bytes per element of a buffer view, as the console's descriptor holds
-/// them for indexed reads (structured: the stride; raw: 1, the index is the
-/// byte; typed: the format's); `None` if `view` is not a buffer view.
-#[cfg(test)]
-fn view_stride(view: &View) -> Option<u32> {
-    view_stride_and_kind(view).0
-}
-
 /// Host heaps' GPU ranges (start, bytes, bytes per slot, sampler), for
 /// device-removed reports: a shader indexing a heap past its end faults.
 static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());

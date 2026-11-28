@@ -6033,6 +6033,7 @@ mod card_merge_tests {
 
     #[test]
     fn write_combined_regions() {
+        use super::{is_write_combined, title_memory_write_combined, write_combined_freed};
         let base = 0x7_a000_0000usize;
         title_memory_write_combined(base, 0x20_0000);
         assert!(is_write_combined(base as u64, 0x10_0000));
