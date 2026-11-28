@@ -74,11 +74,16 @@
 .vs/
 .idea/
 *.swp
-*.log
 Thumbs.db
 .DS_Store
 
-# Large historical diagnostic logs from upstream runs
-/diagnostics/run-*.txt
-/diagnostics/run-*.txt.gz
-/diagnostics/timing-run-*.txt
+# NVIDIA's own files (Get-NVIDIA-DLSS.cmd fetches them from NVIDIA; never part of this repository)
+/nvidia-sdk/
+# AMD's own files (Get-AMD-FSR.cmd fetches them from AMD; never part of this repository)
+/amd-sdk/
+# What the F1 menu saved
+/victory-settings.txt
+/victory-settings.*.txt
+/D3D12/
+/diagnostics/
+*.log

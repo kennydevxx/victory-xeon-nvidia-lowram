@@ -7,7 +7,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::{DLL_PROCESS_DETACH, LoadedImage};
@@ -24,21 +24,17 @@ struct Mapped {
 }
 
 /// Every title image we mapped, in load order.
-static IMAGES: RwLock<Vec<Mapped>> = RwLock::new(Vec::new());
+static IMAGES: Mutex<Vec<Mapped>> = Mutex::new(Vec::new());
 
-fn images_write() -> RwLockWriteGuard<'static, Vec<Mapped>> {
-    IMAGES.write().unwrap_or_else(|e| e.into_inner())
-}
-
-fn images_read() -> RwLockReadGuard<'static, Vec<Mapped>> {
-    IMAGES.read().unwrap_or_else(|e| e.into_inner())
+fn images() -> std::sync::MutexGuard<'static, Vec<Mapped>> {
+    IMAGES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub(crate) fn mapped(image: &LoadedImage) {
     // SAFETY: reads our own static, so the linker keeps it (and its section).
     unsafe { std::ptr::from_ref(&ON_THREAD).read_volatile() };
     let image = Arc::new(image.clone());
-    let mut images = images_write();
+    let mut images = images();
     images.retain(|m| m.image.base() != image.base());
     images.push(Mapped {
         image,
@@ -50,7 +46,7 @@ pub(crate) fn mapped(image: &LoadedImage) {
 /// Its `DLL_PROCESS_ATTACH` is done. The list keeps attach order, which is
 /// the Windows loader's initialisation order.
 pub(crate) fn attached(base: usize) {
-    let mut images = images_write();
+    let mut images = images();
     if let Some(i) = images.iter().position(|m| m.image.base() == base) {
         let mut m = images.remove(i);
         m.attached = true;
@@ -66,7 +62,7 @@ pub(crate) fn attached(base: usize) {
 }
 
 pub(crate) fn detached(base: usize) {
-    if let Some(m) = images_write().iter_mut().find(|m| m.image.base() == base) {
+    if let Some(m) = images().iter_mut().find(|m| m.image.base() == base) {
         m.attached = false;
     }
 }
@@ -88,7 +84,7 @@ const DETACH_DEADLINE: Duration = Duration::from_secs(5);
 /// `DLL_PROCESS_DETACH`, DLLs in reverse initialisation order, then the
 /// exe's TLS callbacks; then the CRT ends the process.
 extern "C" fn detach_all() {
-    let attached: Vec<_> = images_write()
+    let attached: Vec<_> = images()
         .iter_mut()
         .filter(|m| m.attached)
         .map(|m| {
@@ -219,13 +215,13 @@ fn end_other_threads(keep: &[u32]) {
 }
 
 pub(crate) fn unmapped(base: usize) {
-    images_write().retain(|m| m.image.base() != base);
+    images().retain(|m| m.image.base() != base);
 }
 
 /// `DisableThreadLibraryCalls` for a title image; `None` if `base` is not
 /// one. Fails, as on Windows, for an image with static TLS.
 pub fn disable_thread_calls(base: usize) -> Option<bool> {
-    let mut images = images_write();
+    let mut images = images();
     let m = images.iter_mut().find(|m| m.image.base() == base)?;
     if m.image.info().tls.is_some() {
         return Some(false);
@@ -249,7 +245,7 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
         return; // our exit watchdog, or threads ending with the process
     }
     // A snapshot: title code may map and attach another DLL from here.
-    let notify: Vec<_> = images_read()
+    let notify: Vec<_> = images()
         .iter()
         .filter(|m| m.attached)
         .map(|m| (m.image.clone(), !m.quiet))

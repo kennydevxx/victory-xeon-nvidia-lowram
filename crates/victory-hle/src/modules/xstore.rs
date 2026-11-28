@@ -1,13 +1,13 @@
-//! XStore as an offline retail console answers it: the game's own licence
-//! and requested durable/package entitlements (e.g. story DLCs, restofworld)
-//! are active retail licences; what needs the live store service (catalog,
-//! consumables, purchase and update pages, collection ids, update checks)
-//! fails with the documented store network error.
+//! XStore as an offline console answers it: the game's own licence is
+//! local and active (a full, owned game); the user owns no add-ons; what
+//! needs the store service (catalog, consumables, purchase and update
+//! pages, collection ids, update checks) fails with the documented store
+//! network error.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
 
-use super::xasync::{self, AsyncBlock, E_ILLEGAL_METHOD_CALL};
+use super::xasync::{self, AsyncBlock, E_ILLEGAL_METHOD_CALL, E_INVALIDARG};
 use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, put_string, text, token,
 };
@@ -131,36 +131,34 @@ fn license_for(owned: bool, block: *mut AsyncBlock) -> HRESULT {
         Ok(xasync::bytes(license)),
     )
 }
-/// The game's own package and any requested content/DLC package queries return a valid active license.
+/// Only the game's own package is installed, so only its licence is valid.
 extern "system" fn license_for_package_async(
     _: This,
     _: Handle,
     package: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let pkg = text(package).unwrap_or_default();
-    tracing::info!(package = %pkg, "package license query: active retail license granted");
-    license_for(true, block)
+    let ours = text(package).is_some_and(|p| p == xpackage::identifier());
+    license_for(ours, block)
 }
-/// Durables / DLC entitlements (e.g. restofworld / story DLCs) return valid active retail licenses.
+/// The user owns no durables: their licences are not valid.
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let id = text(store_id).unwrap_or_default();
-    tracing::info!(
-        store_id = %id,
-        "durable/DLC license query: active retail license granted"
+    tracing::debug!(
+        store_id = text(store_id).unwrap_or_default(),
+        "durable not owned"
     );
-    license_for(true, block)
+    license_for(false, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
 }
 extern "system" fn is_license_valid(_: This, license: Handle) -> bool {
-    !license.is_null() && license != handle(&INVALID)
+    license == handle(&VALID)
 }
 
 /// The game licence, as the public API lays it out.
@@ -181,13 +179,7 @@ pub struct GameLicense {
 /// store's first SKU), not a trial, without expiry.
 fn game_license() -> GameLicense {
     let mut sku = [0u8; 18];
-    let store_id = runtime::title().store_id;
-    let effective_store_id = if store_id.is_empty() {
-        "9NL3WWNZLZZN"
-    } else {
-        store_id.as_str()
-    };
-    let id = format!("{effective_store_id}/0010");
+    let id = format!("{}/0010", runtime::title().store_id);
     let len = id.len().min(sku.len() - 1);
     sku[..len].copy_from_slice(&id.as_bytes()[..len]);
     GameLicense {
@@ -308,8 +300,9 @@ extern "system" fn install_async(
     offline(block, "package download")
 }
 
-/// The game's own store id maps to its installation; associated DLC queries
-/// resolve to the main installation.
+/// The game's own store id maps to its installation; nothing else is
+/// installed, and any other id gets the documented E_INVALIDARG (not
+/// XPackage's "could not resolve" error).
 extern "system" fn package_identifier(
     _: This,
     store_id: *const c_char,
@@ -317,15 +310,12 @@ extern "system" fn package_identifier(
     buffer: *mut u8,
 ) -> HRESULT {
     let title = runtime::title();
-    let requested = text(store_id).unwrap_or_default();
-    let matches_title = !title.store_id.is_empty()
-        && requested
-            .get(..title.store_id.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&title.store_id));
-    if !matches_title && !requested.is_empty() {
-        tracing::debug!(store_id = %requested, "mapping DLC store id to main package identifier");
+    match text(store_id) {
+        Some(id) if !title.store_id.is_empty() && id == title.store_id => {
+            put_string(&xpackage::identifier(), size, buffer, std::ptr::null_mut())
+        }
+        _ => E_INVALIDARG,
     }
-    put_string(&xpackage::identifier(), size, buffer, std::ptr::null_mut())
 }
 
 /// Licences never change offline, so these callbacks never run.
@@ -343,7 +333,7 @@ extern "system" fn unregister(_: This, _: Handle, _token: u64, _wait: bool) -> b
     true
 }
 
-static VTABLE: Methods<76> = Methods([
+static VTABLE: Methods<77> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -378,9 +368,9 @@ static VTABLE: Methods<76> = Methods([
     missing::<31> as *const (),              // 0xf8
     missing::<32> as *const (),              // 0x100
     consumable_balance_async as *const (),   // 0x108
-    status as *const (),                     // 0x110
+    count_status as *const (),               // 0x110
     report_fulfillment_async as *const (),   // 0x118
-    missing::<36> as *const (),              // 0x120
+    count_status as *const (),               // 0x120
     user_id_async as *const (),              // 0x128 collections id
     size_status as *const (),                // 0x130
     string_status as *const (),              // 0x138
@@ -394,11 +384,11 @@ static VTABLE: Methods<76> = Methods([
     missing::<47> as *const (),              // 0x178
     missing::<48> as *const (),              // 0x180
     purchase_ui_async as *const (),          // 0x188
-    missing::<50> as *const (),              // 0x190
+    status as *const (),                     // 0x190
     missing::<51> as *const (),              // 0x198 rate and review
     missing::<52> as *const (),              // 0x1a0
     redeem_ui_async as *const (),            // 0x1a8
-    missing::<54> as *const (),              // 0x1b0
+    status as *const (),                     // 0x1b0
     updates_async as *const (),              // 0x1b8
     count_status as *const (),               // 0x1c0
     array_status as *const (),               // 0x1c8
@@ -420,6 +410,7 @@ static VTABLE: Methods<76> = Methods([
     missing::<73> as *const (),              // 0x248 associated products page
     missing::<74> as *const (),              // 0x250
     product_page_ui_async as *const (),      // 0x258
+    status as *const (),                     // 0x260
 ]);
 
 #[cfg(test)]
@@ -434,6 +425,133 @@ mod tests {
             callback: None,
             internal: [0; 4],
         }
+    }
+
+    #[test]
+    fn offline_async_calls_report_network_error_from_their_result_slots() {
+        assert!(VTABLE.0.len() > 0x260 / 8);
+
+        let this: This = &OBJECT;
+        type StoreIdAsync =
+            extern "system" fn(This, Handle, *const c_char, *mut AsyncBlock) -> HRESULT;
+        type ReportFulfillmentAsync = extern "system" fn(
+            This,
+            Handle,
+            *const c_char,
+            u32,
+            *const c_void,
+            *mut AsyncBlock,
+        ) -> HRESULT;
+        type PurchaseUiAsync = extern "system" fn(
+            This,
+            Handle,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *mut AsyncBlock,
+        ) -> HRESULT;
+        type RedeemUiAsync = extern "system" fn(
+            This,
+            Handle,
+            *const c_char,
+            *const *const c_char,
+            usize,
+            bool,
+            *mut AsyncBlock,
+        ) -> HRESULT;
+        type StatusResult = extern "system" fn(This, *mut AsyncBlock) -> HRESULT;
+        type CountResult = extern "system" fn(This, *mut AsyncBlock, *mut u32) -> HRESULT;
+
+        let mut b = block();
+        assert_eq!(
+            method::<StoreIdAsync>(&OBJECT, 0x258)(
+                this,
+                handle(&CONTEXT),
+                c"9DUMMY".as_ptr(),
+                &mut b,
+            ),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), NETWORK_ERROR);
+        assert_eq!(
+            method::<StatusResult>(&OBJECT, 0x260)(this, &mut b),
+            NETWORK_ERROR
+        );
+
+        let mut b = block();
+        let mut remaining = 7u32;
+        assert_eq!(
+            method::<ReportFulfillmentAsync>(&OBJECT, 0x118)(
+                this,
+                handle(&CONTEXT),
+                c"9DUMMY".as_ptr(),
+                1,
+                std::ptr::null(),
+                &mut b,
+            ),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), NETWORK_ERROR);
+        assert_eq!(
+            method::<CountResult>(&OBJECT, 0x120)(this, &mut b, &mut remaining),
+            NETWORK_ERROR
+        );
+        assert_eq!(remaining, 7);
+
+        let mut b = block();
+        assert_eq!(
+            method::<PurchaseUiAsync>(&OBJECT, 0x188)(
+                this,
+                handle(&CONTEXT),
+                c"9DUMMY".as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut b,
+            ),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), NETWORK_ERROR);
+        assert_eq!(
+            method::<StatusResult>(&OBJECT, 0x190)(this, &mut b),
+            NETWORK_ERROR
+        );
+
+        let mut b = block();
+        assert_eq!(
+            method::<RedeemUiAsync>(&OBJECT, 0x1a8)(
+                this,
+                handle(&CONTEXT),
+                c"DUMMY-TOKEN".as_ptr(),
+                std::ptr::null(),
+                0,
+                false,
+                &mut b,
+            ),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), NETWORK_ERROR);
+        assert_eq!(
+            method::<StatusResult>(&OBJECT, 0x1b0)(this, &mut b),
+            NETWORK_ERROR
+        );
+
+        let mut b = block();
+        let mut balance = 3u32;
+        assert_eq!(
+            method::<StoreIdAsync>(&OBJECT, 0x108)(
+                this,
+                handle(&CONTEXT),
+                c"9DUMMY".as_ptr(),
+                &mut b,
+            ),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), NETWORK_ERROR);
+        assert_eq!(
+            method::<CountResult>(&OBJECT, 0x110)(this, &mut b, &mut balance),
+            NETWORK_ERROR
+        );
+        assert_eq!(balance, 3);
     }
 
     #[test]
@@ -456,9 +574,6 @@ mod tests {
         // SAFETY: written by the call.
         let license = unsafe { license.assume_init() };
         assert!(license.is_active && !license.is_trial);
-        let sku_end = license.sku_store_id.iter().position(|&b| b == 0).unwrap();
-        let sku = std::str::from_utf8(&license.sku_store_id[..sku_end]).unwrap();
-        assert!(sku.ends_with("/0010") && sku.len() > "/0010".len());
 
         let mut b = block();
         assert_eq!(
@@ -474,9 +589,6 @@ mod tests {
 
         type Durable = extern "system" fn(This, Handle, *const c_char, *mut AsyncBlock) -> HRESULT;
         type License = extern "system" fn(This, *mut AsyncBlock, *mut Handle) -> HRESULT;
-        type IsValid = extern "system" fn(This, Handle) -> bool;
-        let is_valid = method::<IsValid>(&OBJECT, 0xb0);
-
         let mut b = block();
         let durable = method::<Durable>(&OBJECT, 0x238);
         assert_eq!(
@@ -489,36 +601,19 @@ mod tests {
             method::<License>(&OBJECT, 0x240)(this, &mut b, &mut l),
             S_OK
         );
-        assert!(is_valid(this, l));
+        assert!(!method::<extern "system" fn(This, Handle) -> bool>(
+            &OBJECT, 0xb0
+        )(this, l));
+    }
 
-        let mut b = block();
-        let pkg_lic = method::<Durable>(&OBJECT, 0xa0);
+    #[test]
+    fn a_store_id_without_a_package_is_an_invalid_argument() {
+        type Query = extern "system" fn(This, *const c_char, usize, *mut u8) -> HRESULT;
+        let query = method::<Query>(&OBJECT, 0x208);
+        let mut id = [0u8; 33];
         assert_eq!(
-            pkg_lic(this, handle(&CONTEXT), c"story000_restofworld".as_ptr(), &mut b),
-            S_OK
+            query(&OBJECT, c"9NOTINSTALLED".as_ptr(), 33, id.as_mut_ptr()),
+            E_INVALIDARG
         );
-        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), S_OK);
-        let mut l_pkg = std::ptr::null();
-        assert_eq!(
-            method::<License>(&OBJECT, 0xa8)(this, &mut b, &mut l_pkg),
-            S_OK
-        );
-        assert!(is_valid(this, l_pkg));
-
-        assert!(!is_valid(this, std::ptr::null()));
-        assert!(!is_valid(this, handle(&INVALID)));
-
-        type PkgId = extern "system" fn(This, *const c_char, usize, *mut u8) -> HRESULT;
-        let pkg_id = method::<PkgId>(&OBJECT, 0x208);
-        let mut buf = [0u8; 33];
-        for id in [c"9NL3WWNZLZZN", c"9nl3wwnzlzzn/0010", c"9DLC12345678"] {
-            buf.fill(0);
-            assert_eq!(pkg_id(this, id.as_ptr(), buf.len(), buf.as_mut_ptr()), S_OK);
-            let len = buf.iter().position(|&b| b == 0).unwrap();
-            assert_eq!(
-                std::str::from_utf8(&buf[..len]).unwrap(),
-                xpackage::identifier()
-            );
-        }
     }
 }

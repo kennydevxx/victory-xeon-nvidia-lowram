@@ -90,6 +90,14 @@ fn query(kind: usize, iid: *const Iid, known: &[Iid], found: This, out: *mut Thi
     object::answer(kind, iid, object::is(iid, known).then_some(found), out)
 }
 
+fn enumeration_not_found(out: *mut This) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: the caller supplies a writable output slot when non-null.
+        unsafe { out.write(std::ptr::null()) };
+    }
+    NOT_FOUND
+}
+
 /// The DXGI device also answers for the D3D12 device.
 extern "system" fn device_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     if crate::device::is_device(iid) {
@@ -112,7 +120,7 @@ extern "system" fn adapter_parent(_: This, iid: *const Iid, out: *mut This) -> H
 }
 extern "system" fn adapter_outputs(_: This, index: u32, out: *mut This) -> HRESULT {
     if index != 0 {
-        return NOT_FOUND;
+        return enumeration_not_found(out);
     }
     object::answer(ADAPTER, &OUTPUT_IIDS[0], Some(&OUTPUT_OBJECT), out)
 }
@@ -144,69 +152,16 @@ extern "system" fn adapter_description(_: This, out: *mut AdapterDescription) ->
     // shortcut: memory sizes are the title's split (GPU-optimal, standard),
     // not measured; revisit once memory is emulated.
     let (gpu_optimal, standard) = crate::console::current().title_memory();
-    let (dedicated, shared) = if gpu_optimal == 0 {
-        let g = standard * 20 / 27;
-        (g, standard - g)
-    } else {
-        (gpu_optimal, standard)
-    };
     let description = AdapterDescription {
         name,
         vendor: AMD,
         device: 0,
         subsystem: 0,
         revision: 0,
-        dedicated_video_memory: dedicated,
+        dedicated_video_memory: gpu_optimal,
         dedicated_system_memory: 0,
-        shared_system_memory: shared,
+        shared_system_memory: standard,
         luid: [1, 0],
-    };
-    // SAFETY: checked non-null; the title passes room for the description.
-    unsafe { out.write(description) };
-    S_OK
-}
-
-#[repr(C)]
-struct AdapterDescription1 {
-    name: [u16; 128],
-    vendor: u32,
-    device: u32,
-    subsystem: u32,
-    revision: u32,
-    dedicated_video_memory: usize,
-    dedicated_system_memory: usize,
-    shared_system_memory: usize,
-    luid: [u32; 2],
-    flags: u32,
-}
-const _: () = assert!(size_of::<AdapterDescription1>() == 0x138);
-
-extern "system" fn adapter_description1(_: This, out: *mut AdapterDescription1) -> HRESULT {
-    if out.is_null() {
-        return E_INVALIDARG;
-    }
-    let mut name = [0; 128];
-    for (slot, unit) in name.iter_mut().zip("VIctory console GPU".encode_utf16()) {
-        *slot = unit;
-    }
-    let (gpu_optimal, standard) = crate::console::current().title_memory();
-    let (dedicated, shared) = if gpu_optimal == 0 {
-        let g = standard * 20 / 27;
-        (g, standard - g)
-    } else {
-        (gpu_optimal, standard)
-    };
-    let description = AdapterDescription1 {
-        name,
-        vendor: AMD,
-        device: 0,
-        subsystem: 0,
-        revision: 0,
-        dedicated_video_memory: dedicated,
-        dedicated_system_memory: 0,
-        shared_system_memory: shared,
-        luid: [1, 0],
-        flags: 0,
     };
     // SAFETY: checked non-null; the title passes room for the description.
     unsafe { out.write(description) };
@@ -218,7 +173,7 @@ extern "system" fn factory_query(this: This, iid: *const Iid, out: *mut This) ->
 }
 extern "system" fn factory_adapters(_: This, index: u32, out: *mut This) -> HRESULT {
     if index != 0 {
-        return NOT_FOUND;
+        return enumeration_not_found(out);
     }
     object::answer(FACTORY, &ADAPTER_IIDS[0], Some(&ADAPTER_OBJECT), out)
 }
@@ -246,7 +201,6 @@ static ADAPTER_FUNCTIONS: Table<24> = {
     f[6] = adapter_parent as *const (); // 0x30
     f[7] = adapter_outputs as *const (); // 0x38
     f[8] = adapter_description as *const (); // 0x40
-    f[10] = adapter_description1 as *const (); // 0x50
     Table(f)
 };
 
@@ -294,9 +248,29 @@ fn display_size() -> (u32, u32) {
     })
 }
 
-/// The console's mode list: one 4K mode at 60 Hz (the title looks
-/// for a 120 Hz one to allow 120 Hz frame intervals).
-/// shortcut: fixed mode, not the host display's; report the host's rates if
+/// The refresh rates the mode list offers: 60 Hz, and with
+/// `VICTORY_DISPLAY_REFRESH=<hz>` (61..=240, e.g. 120) that rate too, as a
+/// console on a television with a faster mode lists it. The title looks for
+/// a 120 Hz mode to allow 120 Hz frame intervals.
+fn refresh_rates() -> &'static [u32] {
+    static RATES: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    RATES.get_or_init(|| {
+        let mut rates = vec![60];
+        if let Some(hz) = std::env::var("VICTORY_DISPLAY_REFRESH").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+            if (61..=240).contains(&hz) {
+                rates.push(hz);
+            } else {
+                tracing::warn!(hz, "VICTORY_DISPLAY_REFRESH outside 61..=240: ignored");
+            }
+        }
+        tracing::info!(?rates, "display refresh rates reported to the title");
+        rates
+    })
+}
+
+/// The console's mode list: the display size at each rate of
+/// [`refresh_rates`] (by default one mode at 60 Hz).
+/// shortcut: fixed modes, not the host display's; report the host's rates if
 /// a title paces by them.
 extern "system" fn modes(
     _: This,
@@ -309,57 +283,32 @@ extern "system" fn modes(
     let Some(count) = (unsafe { count.as_mut() }) else {
         return E_INVALIDARG;
     };
+    let rates = refresh_rates();
+    let n = rates.len() as u32;
     if out.is_null() {
-        *count = 1;
+        *count = n;
         return S_OK;
     }
-    if *count < 1 {
+    // As DXGI: what fits is written; a short buffer says so and keeps its count.
+    let fits = (*count).min(n) as usize;
+    let (width, height) = display_size();
+    for (i, &hz) in rates.iter().take(fits).enumerate() {
+        let mode = Mode {
+            width,
+            height,
+            refresh: [hz, 1],
+            format: 0,
+            scanlines: 1, // progressive
+            scaling: 0,
+            flags: 0,
+        };
+        // SAFETY: checked non-null; `i` < the title's `count`.
+        unsafe { out.add(i).write(mode) };
+    }
+    if *count < n {
         return MORE_DATA;
     }
-    *count = 1;
-    let (width, height) = display_size();
-    let mode = Mode {
-        width,
-        height,
-        refresh: [60, 1],
-        format: 0,
-        scanlines: 1, // progressive
-        scaling: 0,
-        flags: 0,
-    };
-    // SAFETY: checked non-null; room for `count` >= 1 modes.
-    unsafe { out.write(mode) };
-    S_OK
-}
-
-#[repr(C)]
-struct OutputDescription {
-    name: [u16; 32],
-    desktop_coordinates: [i32; 4],
-    attached_to_desktop: i32,
-    rotation: u32,
-    monitor: usize,
-}
-const _: () = assert!(size_of::<OutputDescription>() == 0x60);
-
-extern "system" fn output_description(_: This, out: *mut OutputDescription) -> HRESULT {
-    if out.is_null() {
-        return E_INVALIDARG;
-    }
-    let mut name = [0; 32];
-    for (slot, unit) in name.iter_mut().zip(r"\\.\DISPLAY1".encode_utf16()) {
-        *slot = unit;
-    }
-    let (width, height) = display_size();
-    let desc = OutputDescription {
-        name,
-        desktop_coordinates: [0, 0, width as i32, height as i32],
-        attached_to_desktop: 1,
-        rotation: 1, // DXGI_MODE_ROTATION_IDENTITY
-        monitor: 1,
-    };
-    // SAFETY: checked non-null; room for the description.
-    unsafe { out.write(desc) };
+    *count = n;
     S_OK
 }
 
@@ -368,8 +317,6 @@ static OUTPUT_FUNCTIONS: Table<32> = {
     let mut f = object::missing_table::<OUTPUT, 32>();
     f[0] = output_query as *const ();
     f[6] = output_parent as *const (); // 0x30
-    f[7] = output_description as *const (); // 0x38
-    f[8] = modes as *const (); // 0x40
     f[21] = modes as *const (); // 0xa8
     Table(f)
 };
@@ -424,36 +371,19 @@ mod tests {
         assert_eq!(outputs(adapter, 0, &mut output), S_OK);
         assert!(!output.is_null());
         assert_eq!(outputs(adapter, 1, &mut output), NOT_FOUND);
-
-        type Describe1 = extern "system" fn(This, *mut AdapterDescription1) -> HRESULT;
-        let mut desc1 = std::mem::MaybeUninit::<AdapterDescription1>::uninit();
-        assert_eq!(
-            slot::<Describe1>(adapter, 0x50)(adapter, desc1.as_mut_ptr()),
-            S_OK
-        );
-        assert_eq!(unsafe { desc1.assume_init() }.vendor, AMD);
-
-        type DescribeOutput = extern "system" fn(This, *mut OutputDescription) -> HRESULT;
-        let mut out_desc = std::mem::MaybeUninit::<OutputDescription>::uninit();
-        assert_eq!(
-            slot::<DescribeOutput>(output, 0x38)(output, out_desc.as_mut_ptr()),
-            S_OK
-        );
-        assert_eq!(unsafe { out_desc.assume_init() }.attached_to_desktop, 1);
     }
 
     #[test]
-    fn adapter_description_reports_non_zero_vram() {
-        let mut desc = std::mem::MaybeUninit::<AdapterDescription>::uninit();
-        assert_eq!(adapter_description(std::ptr::null(), desc.as_mut_ptr()), S_OK);
-        let d = unsafe { desc.assume_init() };
-        assert!(d.dedicated_video_memory > 0, "dedicated_video_memory must never be zero");
-        assert!(d.shared_system_memory > 0, "shared_system_memory must be positive");
-
-        let mut desc1 = std::mem::MaybeUninit::<AdapterDescription1>::uninit();
-        assert_eq!(adapter_description1(std::ptr::null(), desc1.as_mut_ptr()), S_OK);
-        let d1 = unsafe { desc1.assume_init() };
-        assert!(d1.dedicated_video_memory > 0, "dedicated_video_memory must never be zero in desc1");
-        assert!(d1.shared_system_memory > 0, "shared_system_memory must be positive in desc1");
+    fn out_of_range_enumeration_clears_output() {
+        for (object, offset, method) in [
+            (&FACTORY_OBJECT, 0x38, "EnumAdapters"),
+            (&FACTORY_OBJECT, 0x60, "EnumAdapters1"),
+            (&ADAPTER_OBJECT, 0x38, "EnumOutputs"),
+        ] {
+            let enumerate = slot::<Indexed>(object, offset);
+            let mut out = object as This;
+            assert_eq!(enumerate(object, 1, &mut out), NOT_FOUND, "{method}");
+            assert!(out.is_null(), "{method} left a stale output pointer");
+        }
     }
 }

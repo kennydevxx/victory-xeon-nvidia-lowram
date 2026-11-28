@@ -11,9 +11,6 @@ use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, 
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext,
 };
-use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualQuery,
-};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
@@ -22,7 +19,7 @@ use windows_sys::Win32::System::Threading::{
     SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
-use crate::crash::{MAX_FRAMES, locate, unwind_checks_enabled, unwind_into};
+use crate::crash::{MAX_FRAMES, locate, unwind_into};
 
 /// Reads `VICTORY_STACKS` and, if set, starts a thread that prints every
 /// thread's stack at each listed time (seconds from now).
@@ -30,19 +27,28 @@ pub fn dump_stacks_on_schedule() {
     let Ok(list) = std::env::var("VICTORY_STACKS") else {
         return;
     };
-    let mut times: Vec<f64> = list
-        .split(',')
-        .filter_map(|t| t.trim().parse().ok())
-        .collect();
-    times.sort_by(f64::total_cmp);
+    let times = schedule(&list);
     let start = std::time::Instant::now();
     std::thread::spawn(move || {
-        for t in times {
-            let at = std::time::Duration::from_secs_f64(t.max(0.0));
+        for at in times {
             std::thread::sleep(at.saturating_sub(start.elapsed()));
             dump_stacks();
         }
     });
+}
+
+/// The times in a `VICTORY_STACKS` list (seconds, comma-separated), in
+/// order. Negative times are now; times no `Duration` holds (`inf`, `NaN`,
+/// `1e20`) are left out instead of panicking the dump thread.
+fn schedule(list: &str) -> Vec<std::time::Duration> {
+    let mut times: Vec<_> = list
+        .split(',')
+        .filter_map(|t| t.trim().parse::<f64>().ok())
+        .filter(|t| !t.is_nan())
+        .filter_map(|t| std::time::Duration::try_from_secs_f64(t.max(0.0)).ok())
+        .collect();
+    times.sort();
+    times
 }
 
 /// `THREAD_BASIC_INFORMATION` (ntddk).
@@ -60,10 +66,8 @@ struct BasicInfo {
 #[repr(C, align(16))]
 struct Aligned(CONTEXT);
 
-/// Prints every other thread's stack to stderr. Each thread is suspended
-/// only while its context is read and unwound into a buffer allocated
-/// beforehand (it may hold the heap lock).
-pub fn dump_stacks() {
+/// The ids of this process's threads but the caller's.
+pub(crate) fn other_threads() -> Vec<u32> {
     // SAFETY: plain queries and a snapshot of this process's threads.
     let (me, process, snapshot) = unsafe {
         (
@@ -73,7 +77,7 @@ pub fn dump_stacks() {
         )
     };
     if snapshot == INVALID_HANDLE_VALUE {
-        return;
+        return Vec::new();
     }
     let mut ids = Vec::new();
     // SAFETY: zeroed is a valid THREADENTRY32; its size is set before use.
@@ -90,6 +94,14 @@ pub fn dump_stacks() {
     }
     // SAFETY: we opened it.
     unsafe { CloseHandle(snapshot) };
+    ids
+}
+
+/// Prints every other thread's stack to stderr. Each thread is suspended
+/// only while its context is read and unwound into a buffer allocated
+/// beforehand (it may hold the heap lock).
+pub fn dump_stacks() {
+    let ids = other_threads();
     eprintln!("VIctory: stacks of {} threads", ids.len());
     for id in ids {
         // SAFETY: opens a thread of our own process.
@@ -103,9 +115,9 @@ pub fn dump_stacks() {
         if thread.is_null() {
             continue;
         }
-        let (frames, (priority, base)) = frames_of(thread);
+        let (frames, (priority, base, affinity)) = frames_of(thread);
         eprintln!(
-            "  thread {id} \"{}\" start {} priority {priority} (base {base})",
+            "  thread {id} \"{}\" start {} priority {priority} (base {base}) affinity {affinity:#x}",
             name_of(thread),
             locate(start_of(thread))
         );
@@ -117,31 +129,9 @@ pub fn dump_stacks() {
     }
 }
 
-/// Returns stack bounds covering `rsp`: the thread's own TEB `[low, high]` when
-/// `rsp` lies inside it, or the committed read-write memory region around `rsp`
-/// when a thread is executing on a custom fiber stack.
-fn stack_bounds_for(rsp: usize, low: usize, high: usize) -> (usize, usize) {
-    if rsp >= low && rsp < high {
-        return (low, high);
-    }
-    // SAFETY: plain zeroed MBI filled by VirtualQuery for `rsp`.
-    unsafe {
-        let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-        if VirtualQuery(rsp as *const _, &mut mbi, size_of_val(&mbi)) != 0
-            && mbi.State == MEM_COMMIT
-            && (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0
-        {
-            let b = mbi.BaseAddress as usize;
-            return (b, b + mbi.RegionSize);
-        }
-    }
-    (low, high)
-}
-
 /// The thread's frames and its current and base scheduling priority (0-31).
-fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
+pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);
-    let checks = unwind_checks_enabled();
     let mut info: BasicInfo = BasicInfo {
         exit_status: 0,
         teb: std::ptr::null(),
@@ -150,6 +140,12 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
         priority: 0,
         base_priority: 0,
     };
+    // Suspended first: a running thread may exit and free its TEB between
+    // the query and the read below.
+    // SAFETY: a thread of this process that is not this one.
+    if unsafe { SuspendThread(thread) } == u32::MAX {
+        return (frames, (0, 0, 0));
+    }
     // SAFETY: writes `info`, whose layout and size are the system's.
     let status = unsafe {
         NtQueryInformationThread(
@@ -161,31 +157,29 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
         )
     };
     if status != 0 || info.teb.is_null() {
-        return (frames, (0, 0));
+        // SAFETY: suspended above.
+        unsafe { ResumeThread(thread) };
+        return (frames, (0, 0, 0));
     }
-    // SAFETY: the TEB of a live thread of this process: its NT_TIB holds
-    // the stack base at +8 and the stack limit at +0x10.
+    // SAFETY: the TEB of a suspended thread of this process: its NT_TIB
+    // holds the stack base at +8 and the stack limit at +0x10.
     let (high, low) = unsafe { (info.teb.add(1).read(), info.teb.add(2).read()) };
     // SAFETY: zeroed is a valid CONTEXT.
     let mut context = Aligned(unsafe { std::mem::zeroed() });
     context.0.ContextFlags = CONTEXT_FULL_AMD64;
-    // SAFETY: suspends, reads and resumes a thread that is not this one;
-    // nothing between suspend and resume allocates or takes a lock the
-    // thread could hold besides the unwinder's own.
+    // SAFETY: reads and resumes the thread suspended above; nothing until
+    // the resume allocates or takes a lock the thread could hold besides
+    // the unwinder's own.
     unsafe {
-        if SuspendThread(thread) == u32::MAX {
-            return (frames, (info.priority, info.base_priority));
-        }
         if GetThreadContext(thread, &mut context.0) != 0 {
-            let (unwind_low, unwind_high) = stack_bounds_for(context.0.Rsp as usize, low, high);
-            unwind_into(context.0, unwind_low, unwind_high, &mut frames, checks);
+            unwind_into(context.0, low, high, &mut frames);
         }
         ResumeThread(thread);
     }
-    (frames, (info.priority, info.base_priority))
+    (frames, (info.priority, info.base_priority, info.affinity))
 }
 
-fn start_of(thread: HANDLE) -> usize {
+pub(crate) fn start_of(thread: HANDLE) -> usize {
     let mut start = 0usize;
     // SAFETY: writes one pointer-sized start address.
     unsafe {
@@ -200,7 +194,7 @@ fn start_of(thread: HANDLE) -> usize {
     start
 }
 
-fn name_of(thread: HANDLE) -> String {
+pub(crate) fn name_of(thread: HANDLE) -> String {
     let mut name = std::ptr::null_mut();
     // SAFETY: the system allocates the string; we free it with LocalFree.
     unsafe {
@@ -248,19 +242,17 @@ mod tests {
         parked.join().unwrap();
     }
 
+    /// Times no `Duration` holds are left out instead of panicking the dump
+    /// thread (`from_secs_f64` panicked on `inf`); the rest come in order.
     #[test]
-    fn stack_bounds_discovers_foreign_fiber_stack() {
-        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree};
-        // SAFETY: reserves and commits a 16 KiB fiber-like stack region.
-        let base = unsafe { VirtualAlloc(std::ptr::null(), 0x4000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
-        assert!(!base.is_null());
-        let addr = base as usize;
-        // Within TEB bounds: returns TEB bounds directly.
-        assert_eq!(stack_bounds_for(0x2000, 0x1000, 0x4000), (0x1000, 0x4000));
-        // Outside TEB bounds (custom fiber stack): discovers committed region bounds.
-        let (f_low, f_high) = stack_bounds_for(addr + 0x2000, 0x1000, 0x4000);
-        assert!(f_low <= addr && f_high >= addr + 0x4000, "got ({f_low:#x}, {f_high:#x})");
-        // SAFETY: releases the test region allocated above.
-        unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+    fn schedules_skip_times_out_of_range() {
+        let secs = |list| {
+            schedule(list)
+                .iter()
+                .map(|d| d.as_secs_f64())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(secs("30, 5,x,-2,inf,NaN,1e20"), [0.0, 5.0, 30.0]);
+        assert!(schedule("").is_empty());
     }
 }

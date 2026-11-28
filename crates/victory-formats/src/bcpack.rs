@@ -274,41 +274,19 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
-    let records_len = blocks * stride;
-    thread_local! {
-        static RECORDS_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    RECORDS_SCRATCH.with_borrow_mut(|records| {
-        if records.len() < records_len {
-            records.resize(records_len, 0);
-        }
-        let res = (|| {
-            let slice = &mut records[..records_len];
-            let mut next = src.iter().copied();
-            lanes(tables, widths, per, blocks, |_| next.next(), slice)?;
-            let slice = slice.chunks_exact(stride);
-            let out = dst.chunks_exact_mut(block);
-            let t = tables;
-            match bc {
-                1 => plain(slice, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
-                3 => plain(slice, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
-                4 => plain(slice, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
-                5 => plain(slice, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
-                6 => bc6(slice, out, &t.bc6),
-                _ => bc7(slice, out, t),
-            }
-        })();
-        shrink_records_scratch(records);
-        res
-    })
-}
-
-const MAX_RECORDS_SCRATCH_RETAINED: usize = 512 * 1024;
-
-fn shrink_records_scratch(records: &mut Vec<u8>) {
-    if records.capacity() > MAX_RECORDS_SCRATCH_RETAINED {
-        records.truncate(MAX_RECORDS_SCRATCH_RETAINED);
-        records.shrink_to(MAX_RECORDS_SCRATCH_RETAINED);
+    let mut records = vec![0u8; blocks * stride];
+    let mut next = src.iter().copied();
+    lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+    let records = records.chunks_exact(stride);
+    let out = dst.chunks_exact_mut(block);
+    let t = tables;
+    match bc {
+        1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
+        3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
+        4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
+        5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
+        6 => bc6(records, out, &t.bc6),
+        _ => bc7(records, out, t),
     }
 }
 
@@ -334,7 +312,6 @@ struct Lane {
 impl Lane {
     /// One step: take the latched byte (header, length or payload) and
     /// decode at most one symbol.
-    #[inline(always)]
     fn step(&mut self, t: &Tables) -> Result<(), Error> {
         if self.phase != 3 {
             let Some(b) = self.latch.take() else {
@@ -412,7 +389,7 @@ impl Lane {
 /// The bucket holding `slot` (below 65536): the last whose start is at or
 /// below it. The window table gives the bucket of the window's first slot;
 /// later buckets that start inside the window are stepped over.
-#[inline(always)]
+#[inline]
 fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
     let start = &t.start[usize::from(model)];
     let mut b = usize::from(t.bucket[usize::from(model)][(slot >> 8) as usize]);
@@ -557,7 +534,7 @@ fn plain<'a>(
     residual: impl Fn(&[u8]) -> Plain,
     pack: fn(&Plain, &mut [u8]),
 ) -> Result<(), Error> {
-    let mut history = [Plain::default(); HISTORY];
+    let mut history = vec![Plain::default(); HISTORY];
     let zero = Plain::default();
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, w.paired);
@@ -794,7 +771,7 @@ fn bc7<'a>(
     out: impl Iterator<Item = &'a mut [u8]>,
     t: &Tables,
 ) -> Result<(), Error> {
-    let mut history = [(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
+    let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
     let zero = (Bc7Ep::default(), Bc7Ix::default());
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, true);
@@ -1094,7 +1071,7 @@ fn bc6<'a>(
     out: impl Iterator<Item = &'a mut [u8]>,
     dictionary: &[(Bc6Ep, Bc6Ix)],
 ) -> Result<(), Error> {
-    let mut history = [(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
+    let mut history = vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {
@@ -1732,15 +1709,5 @@ mod tests {
             let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&ix.ix[0][0]);
             assert!(ok, "entry {k}: {:?}", ix.ix);
         }
-    }
-
-    #[test]
-    fn records_scratch_shrinks_to_512k() {
-        let mut buf = Vec::new();
-        buf.resize(2 * 1024 * 1024, 0xAB);
-        assert!(buf.capacity() >= 2 * 1024 * 1024);
-        shrink_records_scratch(&mut buf);
-        assert!(buf.capacity() <= 512 * 1024 + 4096);
-        assert!(buf.len() <= 512 * 1024);
     }
 }

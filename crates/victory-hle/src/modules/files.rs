@@ -45,55 +45,6 @@ fn drives() -> MutexGuard<'static, Vec<(u16, Vec<u16>)>> {
     DRIVES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Mounted virtual device aliases: lower-case name (UTF-16, without colon)
-/// and host root (UTF-16, no trailing separator, no NUL).
-static ALIASES: Mutex<Vec<(Vec<u16>, Vec<u16>)>> = Mutex::new(Vec::new());
-
-fn aliases() -> MutexGuard<'static, Vec<(Vec<u16>, Vec<u16>)>> {
-    ALIASES.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Default console virtual device prefixes that fall back to package drive
-/// `G:` when not explicitly mounted via [`mount_alias`].
-const DEFAULT_ALIASES: &[&[u8]] = &[b"platform", b"common", b"update", b"package"];
-
-fn is_scheme_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
-}
-
-fn eq_ascii_ignore_case(a: &[u16], b: &[u16]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|(&x, &y)| {
-            u8::try_from(x).ok().map(|v| v.to_ascii_lowercase())
-                == u8::try_from(y).ok().map(|v| v.to_ascii_lowercase())
-        })
-}
-
-fn eq_scheme_ascii(scheme: &[u16], ascii_lower: &[u8]) -> bool {
-    scheme.len() == ascii_lower.len()
-        && scheme.iter().zip(ascii_lower).all(|(&c, &b)| {
-            u8::try_from(c).ok().map(|v| v.to_ascii_lowercase()) == Some(b)
-        })
-}
-
-/// Mounts the host folder `root` under a named virtual device alias (such as
-/// `"platform"`, `"common"`, `"update"`, or `"package"`). Trailing colons are
-/// trimmed and lookup is case-insensitive.
-pub fn mount_alias(name: &str, root: &Path) {
-    let clean = name.trim_end_matches(':');
-    if clean.is_empty() || !clean.bytes().all(is_scheme_char) {
-        return;
-    }
-    let key: Vec<u16> = clean
-        .bytes()
-        .map(|b| u16::from(b.to_ascii_lowercase()))
-        .collect();
-    tracing::info!(alias = %clean, root = %root.display(), "virtual device alias");
-    let mut aliases = aliases();
-    aliases.retain(|(k, _)| k != &key);
-    aliases.push((key, root_wide(root)));
-}
-
 /// Gives the host folder `root` a drive letter (the same one if it already
 /// has one): the highest letter neither the host nor another mount uses.
 pub fn mount(root: &Path) -> Option<char> {
@@ -132,8 +83,15 @@ pub fn mount_at(letter: char, root: &Path) {
 }
 
 /// `root` as UTF-16, absolute, without trailing separators (a drive root
-/// keeps its own).
+/// keeps its own). An empty root is the current directory, as it is to a
+/// path joined to it: it is the title's folder when the title is run by its
+/// file name alone (`victory run game.exe`).
 fn root_wide(root: &Path) -> Vec<u16> {
+    let root = if root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        root
+    };
     let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
     let mut wide: Vec<u16> = root.as_os_str().encode_wide().collect();
     while wide.len() > 3 && wide.last().is_some_and(|c| SEPARATORS.contains(c)) {
@@ -184,96 +142,45 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     out
 }
 
-/// Resolves the host root for a drive letter (`colon_pos == 1`) or virtual
-/// device alias (`colon_pos > 1`), passing `(root, is_alias)` to `f`.
-/// Acquires at most one lock at a time to avoid nested lock contention.
-fn find_root<R>(rest: &[u16], colon_pos: usize, f: impl FnOnce(&[u16], bool) -> R) -> Option<R> {
-    if colon_pos == 1 {
-        let letter = u8::try_from(rest[0]).ok().filter(u8::is_ascii_alphabetic)?;
-        let letter = u16::from(letter.to_ascii_uppercase());
-        let drives = drives();
-        let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
-        return Some(f(root, false));
-    }
-
-    let scheme = &rest[..colon_pos];
-    if !scheme
-        .iter()
-        .all(|&c| u8::try_from(c).ok().is_some_and(is_scheme_char))
-    {
-        return None;
-    }
-    {
-        let aliases = aliases();
-        if let Some((_, root)) = aliases.iter().find(|(k, _)| eq_ascii_ignore_case(k, scheme)) {
-            return Some(f(root, true));
-        }
-    }
-    if DEFAULT_ALIASES
-        .iter()
-        .any(|&d| eq_scheme_ascii(scheme, d))
-    {
-        let drives = drives();
-        let (_, root) = drives.iter().find(|(l, _)| *l == u16::from(b'G'))?;
-        return Some(f(root, true));
-    }
-    None
-}
-
 /// The host path, NUL-terminated, for `path` (without its NUL) if it is on
-/// a virtual drive or a mounted virtual device alias.
+/// a virtual drive.
 pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     let (prefix, rest) = match path.strip_prefix(&VERBATIM[..]) {
         Some(rest) => (&VERBATIM[..], rest),
         None => (&[][..], path),
     };
-    let colon_pos = rest.iter().position(|&c| c == u16::from(b':'))?;
-    if colon_pos == 0 {
+    let &[letter, colon, ..] = rest else {
+        return None;
+    };
+    if colon != u16::from(b':') {
         return None;
     }
-    let tail = &rest[colon_pos + 1..];
-    find_root(rest, colon_pos, |root, is_alias| {
-        if (prefix.is_empty() && root.len() + tail.len() >= LONG)
-            || (is_alias && !prefix.is_empty())
-        {
-            let mut out = verbatim(root, tail);
-            out.push(0);
-            return out;
-        }
-        let mut out = prefix.to_vec();
-        out.extend_from_slice(root);
-        if is_alias {
-            if !out.last().is_some_and(|c| SEPARATORS.contains(c)) {
-                out.push(b'\\'.into());
-            }
-            for &c in tail {
-                let ch = if c == u16::from(b'/') {
-                    b'\\'.into()
-                } else {
-                    c
-                };
-                if ch == u16::from(b'\\') && out.last() == Some(&u16::from(b'\\')) {
-                    continue;
-                }
-                out.push(ch);
-            }
-        } else {
-            // `X:` and `X:name` are relative to the root.
-            if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
-                out.push(b'\\'.into());
-            }
-            let verbatim = !prefix.is_empty();
-            out.extend(tail.iter().map(|&c| {
-                if verbatim && c == u16::from(b'/') {
-                    b'\\'.into()
-                } else {
-                    c
-                }
-            }));
-        }
+    let letter = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?;
+    let letter = u16::from(letter.to_ascii_uppercase());
+    let drives = drives();
+    let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
+    let tail = &rest[2..];
+    if prefix.is_empty() && root.len() + tail.len() >= LONG {
+        let mut out = verbatim(root, tail);
         out.push(0);
-        out
-    })
+        return Some(out);
+    }
+    let mut out = prefix.to_vec();
+    out.extend_from_slice(root);
+    // `X:` and `X:name` are relative to the root.
+    if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
+        out.push(b'\\'.into());
+    }
+    let verbatim = !prefix.is_empty();
+    out.extend(tail.iter().map(|&c| {
+        if verbatim && c == u16::from(b'/') {
+            b'\\'.into()
+        } else {
+            c
+        }
+    }));
+    out.push(0);
+    Some(out)
 }
 
 /// A title's wide path: the host path when it is on a virtual drive, else
@@ -310,38 +217,27 @@ fn trace(path: &[u16], host: Option<&[u16]>) {
 }
 
 /// A narrow path (ANSI code page, as the host decodes it) on a virtual
-/// drive or virtual device alias, as a wide host path.
+/// drive, as a wide host path.
 fn narrow(path: *const c_char) -> Option<Vec<u16>> {
     if path.is_null() {
         return None;
     }
     // SAFETY: the title passes a NUL-terminated path.
     let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
-    // The drive or device prefix is ASCII in every code page; decode only candidates.
-    let candidate = bytes.strip_prefix(br"\\?\").unwrap_or(bytes);
-    let colon_pos = candidate.iter().position(|&b| b == b':');
-    let is_candidate = colon_pos.is_some_and(|pos| {
-        let scheme = &candidate[..pos];
-        if pos == 1 {
-            scheme[0].is_ascii_alphabetic()
-        } else {
-            pos > 1 && scheme.iter().all(|&b| is_scheme_char(b))
+    // The drive part is ASCII in every code page; decode only candidates.
+    match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
+        [letter, b':', ..] if letter.is_ascii_alphabetic() => {}
+        _ => {
+            tracing::debug!(path = %String::from_utf8_lossy(bytes), "title path");
+            return None;
         }
-    });
-    if !is_candidate {
-        tracing::debug!(path = %String::from_utf8_lossy(bytes), "title path");
-        return None;
     }
     let len = i32::try_from(bytes.len()).ok()?;
     // SAFETY: sizing call, then a call with room for `n` units.
     let wide = unsafe {
         let n = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
-        let count = usize::try_from(n).ok().filter(|&c| c > 0)?;
-        let mut wide = vec![0u16; count];
-        let written = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
-        if written <= 0 {
-            return None;
-        }
+        let mut wide = vec![0u16; usize::try_from(n).ok()?];
+        MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
         wide
     };
     let host = translate(&wide);
@@ -630,10 +526,7 @@ pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> Fi
 // fail there instead of faulting into its handler; the title's
 // synchronous reads (title+0x313fc0) read straight into 4 KiB-aligned
 // destinations and retry a failed `ReadFile` forever. So the destination
-// is opened first. A block guarded again before the kernel writes it (the
-// guard over all the views of a page protects other views from other
-// threads) fails that `ReadFile`, and the title's retry opens it again;
-// `fread` has no such retry and reads beside instead (see there).
+// is opened first, and not guarded again before the call is done.
 
 pub extern "system" fn ReadFile(
     file: *mut c_void,
@@ -642,10 +535,31 @@ pub extern "system" fn ReadFile(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
-    victory_gpu::kernel_will_write(buffer as usize, len as usize);
-    host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
+    let writing = victory_gpu::kernel_writing(buffer as usize, len as usize);
+    let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
         file, buffer, len, read, overlapped,
-    )
+    );
+    // The call's error is the title's to ask for.
+    // SAFETY: plain calls.
+    let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    // shortcut: a read that goes on after the call (overlapped) is written
+    // into pages the kernel has locked by now: it lands all the same, but a
+    // refresh that guards its blocks before it does will not see it.
+    if done == 0 && error == windows_sys::Win32::Foundation::ERROR_IO_PENDING {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::info!(len, "ReadFile: a read of the title's goes on after the call"));
+    }
+    if done == 0 && error == windows_sys::Win32::Foundation::ERROR_NOACCESS {
+        static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::warn!(n, buffer = format_args!("{buffer:p}"), len, "ReadFile: the title's buffer could not be written");
+        }
+    }
+    drop(writing);
+    // SAFETY: as above.
+    unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
+    done
 }
 
 /// The host CRT reads large requests straight into the caller's buffer
@@ -656,30 +570,10 @@ pub extern "system" fn ReadFile(
 /// own writes. Returns the items read, as the CRT does; the bytes of a
 /// partial last item are copied too, as the CRT leaves them.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
-    let read = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize);
-    let total = size.saturating_mul(count);
-    if buffer.is_null() || total == 0 {
-        // The CRT's own checks and answer (EINVAL, or nothing to read).
-        return read(buffer, size, count, stream);
-    }
-    const CHUNK: usize = 1 << 20;
-    let mut beside = vec![0u8; total.min(CHUNK)];
-    let mut done = 0;
-    while done < total {
-        let want = (total - done).min(CHUNK);
-        let n = read(beside.as_mut_ptr(), 1, want, stream);
-        if n > 0 {
-            victory_gpu::kernel_will_write(buffer as usize + done, n);
-            // SAFETY: the caller's buffer holds `size * count` bytes, and
-            // `done + n` is at most that.
-            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), buffer.add(done), n) };
-            done += n;
-        }
-        if n < want {
-            break;
-        }
-    }
-    done / size
+    let _writing = victory_gpu::kernel_writing(buffer as usize, size.saturating_mul(count));
+    host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
+        buffer, size, count, stream,
+    )
 }
 
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
@@ -976,85 +870,17 @@ mod tests {
             verbatim(&w(r"\\server\share\")[..15], &w("/x/../../y")[..10]),
             w(r"\\?\UNC\server\share\y")[..22].to_vec()
         );
-
-        // Console custom device schemes fall back to `G:` when not explicitly overridden.
-        assert_eq!(
-            tr("platform:/shaders/v2/fxdb_init".into()),
-            Some(format!(r"{}\shaders\v2\fxdb_init", package.path().display()))
-        );
-        assert_eq!(
-            tr("PLATFORM://shaders//v2\\fxdb_init".into()),
-            Some(format!(r"{}\shaders\v2\fxdb_init", package.path().display()))
-        );
-        assert_eq!(
-            tr("Common:/data/version.txt".into()),
-            Some(format!(r"{}\data\version.txt", package.path().display()))
-        );
-        assert_eq!(
-            tr("update:x64/patch.rpf".into()),
-            Some(format!(r"{}\x64\patch.rpf", package.path().display()))
-        );
-        assert_eq!(
-            tr("package:/".into()),
-            Some(format!(r"{}\", package.path().display()))
-        );
-        assert_eq!(
-            tr(r"\\?\Platform:/shaders/../shaders/v2/fxdb_init".into()),
-            Some(format!(r"\\?\{}\shaders\v2\fxdb_init", package.path().display()))
-        );
-        assert_eq!(tr("http://example.com/test".into()), None);
-        assert_eq!(tr(":/bad".into()), None);
-        assert_eq!(tr("dir/file:stream".into()), None);
     }
 
+    /// A title run by its file name alone has an empty folder: the drive
+    /// over it is the current directory, not the current drive's root.
     #[test]
-    fn rewrites_explicit_device_aliases_and_narrow_paths() {
-        let dir = tempfile::tempdir().unwrap();
-        let shaders_dir = dir.path().join("shaders").join("v2");
-        std::fs::create_dir_all(&shaders_dir).unwrap();
-        std::fs::write(shaders_dir.join("fxdb_init"), b"SGD4").unwrap();
-
-        mount_alias("testplat:", dir.path());
-        mount_alias("testcommon", dir.path());
-
-        let tr = |s: &str| translate(&w(s)[..s.encode_utf16().count()]).map(|v| text(&v));
-        assert_eq!(
-            tr("TestPlat:/shaders/v2/fxdb_init"),
-            Some(format!(r"{}\shaders\v2\fxdb_init", dir.path().display()))
-        );
-        assert_eq!(
-            tr("TESTCOMMON:shaders/v2/fxdb_init"),
-            Some(format!(r"{}\shaders\v2\fxdb_init", dir.path().display()))
-        );
-
-        // Narrow Win32 & CRT APIs must resolve multi-char device aliases too.
-        const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
-        assert_ne!(
-            GetFileAttributesA(c"TestPlat:/shaders/v2/fxdb_init".as_ptr()),
-            INVALID_FILE_ATTRIBUTES
-        );
-
-        const GENERIC_READ: u32 = 0x8000_0000;
-        const OPEN_EXISTING: u32 = 3;
-        let null = std::ptr::null_mut();
-        let h = CreateFileA(
-            c"testplat://shaders/v2/fxdb_init".as_ptr(),
-            GENERIC_READ,
-            1,
-            null,
-            OPEN_EXISTING,
-            0,
-            null,
-        );
-        assert_ne!(h as isize, -1);
-        host!("kernel32.dll", "CloseHandle": extern "system" fn(Handle) -> i32)(h);
-
-        let f = fopen(c"testplat:/shaders/v2/fxdb_init".as_ptr(), c"rb".as_ptr());
-        assert!(!f.is_null());
-        let mut buf = [0u8; 4];
-        assert_eq!(fread(buf.as_mut_ptr(), 1, 4, f), 4);
-        assert_eq!(&buf, b"SGD4");
-        host!("ucrtbase.dll", "fclose": extern "C" fn(File) -> i32)(f);
+    fn an_empty_root_is_the_current_directory() {
+        let letter = mount(Path::new("")).unwrap();
+        let path = format!(r"{letter}:\a.rpf");
+        let host = translate(&w(&path)[..path.len()]).map(|v| text(&v));
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(host, Some(cwd.join("a.rpf").display().to_string()));
     }
 
     #[test]

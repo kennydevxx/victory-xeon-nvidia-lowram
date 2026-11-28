@@ -637,13 +637,13 @@ dependencies = [
  "clap",
  "memchr",
  "victory-core",
+ "victory-formats",
  "victory-game",
  "victory-hle",
  "victory-loader",
  "victory-pe",
  "victory-shader",
  "walkdir",
- "windows-sys",
 ]
 
 [[package]]

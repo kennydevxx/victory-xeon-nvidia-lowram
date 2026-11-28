@@ -4,6 +4,9 @@
 //! `VICTORY_LOG=victory_loader=trace,info`. Debug and trace output exist
 //! only in builds with the `diagnostics` feature; a plain release build
 //! logs info and above whatever the filter asks for.
+//!
+//! `VICTORY_LOG_FILE=<path>`: every line is added to that file too, without
+//! colours (`victory play` names one for each start).
 
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
@@ -17,31 +20,37 @@ const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
     LevelFilter::INFO
 };
 
-fn open_log_file(path: &std::ffi::OsStr) -> Option<std::fs::File> {
-    if path.is_empty() {
-        return None;
-    }
-    let path = std::path::PathBuf::from(path);
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    std::fs::File::create(path).ok()
-}
-
 pub fn init(default_level: &str) {
     let filter = std::env::var("VICTORY_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
         .ok()
         .and_then(|v| EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| EnvFilter::new(default_level));
-    let file_layer = std::env::var_os("VICTORY_LOG_FILE")
-        .and_then(|path| open_log_file(&path))
+    // (Opened again right after it was made: a virus scanner may hold a new
+    // file for a moment, so a refusal is tried again a few times.)
+    let open = |path: &std::ffi::OsString| {
+        let mut tries = 0;
+        loop {
+            match std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                Ok(file) => return Some(file),
+                Err(_) if tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => {
+                    eprintln!("VICTORY_LOG_FILE: no log file ({e}); this run logs to this window only");
+                    return None;
+                }
+            }
+        }
+    };
+    let file = std::env::var_os("VICTORY_LOG_FILE")
+        .filter(|path| !path.is_empty())
+        .and_then(|path| open(&path))
         .map(|file| {
             tracing_subscriber::fmt::layer()
-                .with_ansi(false)
                 .with_target(true)
+                .with_ansi(false)
                 .with_writer(std::sync::Mutex::new(file))
         });
     let _ = tracing_subscriber::registry()
@@ -52,34 +61,6 @@ pub fn init(default_level: &str) {
                 .with_target(true)
                 .with_writer(std::io::stderr),
         )
-        .with(file_layer)
+        .with(file)
         .try_init();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::open_log_file;
-    use std::ffi::OsStr;
-    use std::io::Write;
-
-    #[test]
-    fn open_log_file_creates_parent_and_truncates() {
-        assert!(open_log_file(OsStr::new("")).is_none());
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let log_path = dir.path().join("nested").join("run.log");
-
-        {
-            let mut file = open_log_file(log_path.as_os_str()).expect("create nested log file");
-            file.write_all(b"old log contents").expect("write initial log");
-        }
-
-        {
-            let mut file = open_log_file(log_path.as_os_str()).expect("reopen log file");
-            file.write_all(b"new").expect("write new log");
-        }
-
-        let contents = std::fs::read_to_string(&log_path).expect("read log file");
-        assert_eq!(contents, "new");
-    }
 }

@@ -147,10 +147,6 @@ extern "system" fn get_id(_: This, _: Handle, out: *mut u64) -> HRESULT {
 extern "system" fn find_by_id(_: This, id: u64, out: *mut Handle) -> HRESULT {
     found(id == XUID, out)
 }
-extern "system" fn get_max_users(_: This, out: *mut u32) -> HRESULT {
-    put(out, 1)
-}
-
 extern "system" fn get_is_guest(_: This, _: Handle, out: *mut bool) -> HRESULT {
     put(out, false)
 }
@@ -280,7 +276,7 @@ static VTABLE: Methods<35> = Methods([
     duplicate as *const (),                // 0x18
     close as *const (),                    // 0x20
     compare as *const (),                  // 0x28
-    get_max_users as *const (),            // 0x30 maximum users
+    missing::<6> as *const (),             // 0x30 maximum users
     add_async as *const (),                // 0x38
     add_result as *const (),               // 0x40
     get_local_id as *const (),             // 0x48

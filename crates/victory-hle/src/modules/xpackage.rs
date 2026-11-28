@@ -43,11 +43,7 @@ pub fn identifier() -> String {
 }
 
 fn is_ours(id: *const c_char) -> bool {
-    match text(id) {
-        None => true,
-        Some(s) if s.is_empty() => true,
-        Some(s) => s.eq_ignore_ascii_case(&identifier()),
-    }
+    text(id).is_some_and(|id| id == identifier())
 }
 
 /// Bytes in the package folder, counted once.
@@ -138,6 +134,16 @@ extern "system" fn register_progress(
     out: *mut u64,
 ) -> HRESULT {
     put(out, token())
+}
+
+/// The completed installation has no pending progress callbacks to wait for.
+extern "system" fn unregister_progress(
+    _: This,
+    _monitor: *const c_void,
+    _token: u64,
+    _wait: bool,
+) -> bool {
+    true
 }
 
 /// 0: ready.
@@ -283,7 +289,7 @@ static VTABLE: Methods<40> = Methods([
     progress as *const (),              // 0x38
     missing::<8> as *const (),          // 0x40 update a monitor
     register_progress as *const (),     // 0x48
-    missing::<10> as *const (),         // 0x50 unregister it
+    unregister_progress as *const (),   // 0x50
     missing::<11> as *const (),         // 0x58 user locale
     find_availability as *const (),     // 0x60
     missing::<13> as *const (),         // 0x68 enumerate chunk availability
@@ -321,6 +327,34 @@ mod tests {
     use crate::modules::xgameruntime::method;
 
     #[test]
+    fn completed_installation_unregisters_progress_immediately() {
+        type Register =
+            extern "system" fn(This, *const c_void, *mut c_void, *const c_void, *mut u64) -> HRESULT;
+        type Unregister = extern "system" fn(This, *const c_void, u64, bool) -> bool;
+        extern "system" fn callback(_: *mut c_void, _: *const c_void) {}
+
+        let this: This = &OBJECT;
+        let register = method::<Register>(&OBJECT, 0x48);
+        assert_eq!(VTABLE.0[0x50 / 8], unregister_progress as *const ());
+        let unregister = method::<Unregister>(&OBJECT, 0x50);
+        for wait in [false, true] {
+            let mut token = 0;
+            assert_eq!(
+                register(
+                    this,
+                    monitor(),
+                    std::ptr::null_mut(),
+                    callback as *const c_void,
+                    &mut token
+                ),
+                S_OK
+            );
+            assert_ne!(token, 0);
+            assert!(unregister(this, monitor(), token, wait));
+        }
+    }
+
+    #[test]
     fn the_installation_is_complete_and_alone() {
         let this: This = &OBJECT;
         type Id = extern "system" fn(This, usize, *mut u8) -> HRESULT;
@@ -343,12 +377,6 @@ mod tests {
             S_OK
         );
         assert_eq!(availability, 0, "ready");
-        availability = 9;
-        assert_eq!(find(this, std::ptr::null(), 0, none, &mut availability), S_OK);
-        assert_eq!(availability, 0, "null means current package");
-        availability = 9;
-        assert_eq!(find(this, c"".as_ptr(), 0, none, &mut availability), S_OK);
-        assert_eq!(availability, 0, "empty means current package");
         assert_eq!(
             find(this, c"dlc".as_ptr(), 0, none, &mut availability),
             NO_PACKAGE

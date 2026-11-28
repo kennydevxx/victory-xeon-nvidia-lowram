@@ -135,7 +135,9 @@ fn valid_container(name: &str) -> bool {
 /// A committed version of a container.
 struct Version {
     dir: PathBuf,
-    number: u64,
+    /// The highest version number any entry in the container's folder
+    /// carries, readable or not; the next commit goes above it.
+    highest: u64,
     name: String,
     display: String,
     /// Blob names; blob `i` is the file `i`.
@@ -177,52 +179,73 @@ fn parse_manifest(bytes: &[u8]) -> Option<Vec<String>> {
     (out.len() >= 2).then_some(out)
 }
 
-/// The container's newest committed version, if any. Removes what a crash
-/// left: unfinished versions and older ones (what cannot be removed now
-/// is left for a later call).
+/// The number of a version folder exactly as [`commit`] names it (`v1`,
+/// `v2`, ...); `None` for anything else, such as `v01`, `v+1` or `v0`.
+fn version_number(file: &str) -> Option<u64> {
+    let n = file.strip_prefix('v')?.parse::<u64>().ok()?;
+    (n > 0 && format!("v{n}") == file).then_some(n)
+}
+
+/// The names in version folder `dir`: container, display, blobs; `None` if
+/// its manifest is missing or does not parse.
+fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
+    let bytes = match std::fs::read(dir.join(MANIFEST)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let Some(mut names) = parse_manifest(&bytes) else {
+        return Ok(None);
+    };
+    let blobs = names.split_off(2);
+    let [name, display] = <[String; 2]>::try_from(names).expect("two names, checked by the parser");
+    Ok(Some((name, display, blobs)))
+}
+
+/// The container's newest readable committed version, if any. Removes what
+/// a crash left: unfinished versions, and versions older than that one.
+/// An unreadable newer folder (a stray, or a broken manifest) is neither
+/// taken nor removed, and never costs the version below it.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
+    let mut highest = 0;
     for entry in std::fs::read_dir(dir)?.flatten() {
         let file = entry.file_name();
         let file = file.to_string_lossy();
         if file.ends_with(".new") {
-            // As far as it goes, like the older versions below: an
-            // unfinished version is never read.
-            if let Err(e) = std::fs::remove_dir_all(entry.path()) {
-                tracing::debug!(dir = %entry.path().display(), %e, "an unfinished save version stays for now");
+            std::fs::remove_dir_all(entry.path())?;
+        } else if let Some(n) = version_number(&file) {
+            highest = highest.max(n);
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                committed.push(n);
             }
-        } else if let Some(n) = file.strip_prefix('v').and_then(|n| n.parse::<u64>().ok()) {
-            committed.push(n);
         }
     }
-    committed.sort_unstable();
-    let Some(&number) = committed.last() else {
+    committed.sort_unstable_by(|a, b| b.cmp(a));
+    if committed.is_empty() {
         return Ok(None);
-    };
-    // Older versions are removed as far as that goes. The highest version
-    // is the container whatever is left below it, and a file another
-    // program holds without letting it be deleted (a virus scanner, a
-    // backup in progress) fails the removal: returning that error made the
-    // container unreadable and every save of it fail for as long as the
-    // file was held.
-    for old in &committed[..committed.len() - 1] {
-        let path = dir.join(format!("v{old}"));
-        if let Err(e) = std::fs::remove_dir_all(&path) {
-            tracing::info!(dir = %path.display(), %e, "an older save version stays for now; it goes at a later save");
-        }
     }
-    let version = dir.join(format!("v{number}"));
-    let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "bad save manifest");
-    let mut names = parse_manifest(&std::fs::read(version.join(MANIFEST))?).ok_or_else(bad)?;
-    let blobs = names.split_off(2);
-    let [name, display] = <[String; 2]>::try_from(names).map_err(|_| bad())?;
-    Ok(Some(Version {
-        dir: version,
-        number,
-        name,
-        display,
-        blobs,
-    }))
+    for (at, &number) in committed.iter().enumerate() {
+        let version = dir.join(format!("v{number}"));
+        let Some((name, display, blobs)) = load(&version)? else {
+            continue;
+        };
+        for old in &committed[at + 1..] {
+            std::fs::remove_dir_all(dir.join(format!("v{old}")))?;
+        }
+        return Ok(Some(Version {
+            dir: version,
+            highest,
+            name,
+            display,
+            blobs,
+        }));
+    }
+    // Versions exist but none reads: keep them all, and refuse.
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "no save version has a readable manifest",
+    ))
 }
 
 /// The version of container `name` in `dir`; none for a missing container
@@ -270,8 +293,9 @@ fn commit(
         match source {
             Source::Data(data) => write(path, data)?,
             // Files are never changed in place, so sharing one is safe.
-            Source::Kept(from) => std::fs::hard_link(from, &path)
-                .or_else(|_| std::fs::copy(from, &path).map(drop))?,
+            Source::Kept(from) => {
+                std::fs::hard_link(from, &path).or_else(|_| write(path, &std::fs::read(from)?))?
+            }
         }
         step();
     }
@@ -484,7 +508,7 @@ impl Update {
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
-        let number = current.as_ref().map_or(1, |v| v.number + 1);
+        let number = current.as_ref().map_or(1, |v| v.highest + 1);
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
@@ -631,30 +655,6 @@ static DELETE: u8 = 0;
 static READ: u8 = 0;
 static SUBMIT: u8 = 0;
 
-extern "system" fn initialize(
-    _: This,
-    _user: *const c_void,
-    config: *const c_char,
-    _sync_on_demand: bool,
-    out: *mut *mut Provider,
-) -> HRESULT {
-    let saves = runtime::title().saves();
-    if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
-        return NO_ACCESS;
-    }
-    match Provider::open(&saves, text(config).as_deref()) {
-        Ok(p) => {
-            let p_ptr = give(p);
-            let hr = put(out, p_ptr);
-            if hr != S_OK {
-                take(p_ptr);
-            }
-            hr
-        }
-        Err(hr) => hr,
-    }
-}
-
 extern "system" fn initialize_async(
     _: This,
     _user: *const c_void,
@@ -681,13 +681,6 @@ extern "system" fn close_provider(_: This, provider: *mut Provider) {
     take(provider);
 }
 
-extern "system" fn remaining_quota(_: This, provider: *const Provider, out: *mut i64) -> HRESULT {
-    match get(provider) {
-        Some(p) => put(out, p.remaining() as i64),
-        None => E_INVALIDARG,
-    }
-}
-
 extern "system" fn quota_async(
     _: This,
     provider: *const Provider,
@@ -700,18 +693,6 @@ extern "system" fn quota_async(
 }
 extern "system" fn quota_result(_: This, block: *mut AsyncBlock, out: *mut i64) -> HRESULT {
     xasync::result(block, (&raw const QUOTA_CALL).cast(), out)
-}
-
-extern "system" fn delete_container(
-    _: This,
-    provider: *const Provider,
-    name: *const c_char,
-) -> HRESULT {
-    match (get(provider), text(name)) {
-        (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
-        (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
-        _ => E_INVALIDARG,
-    }
 }
 
 extern "system" fn delete_async(
@@ -764,21 +745,6 @@ extern "system" fn enumerate_containers(
     S_OK
 }
 
-extern "system" fn enumerate_containers_by_name(
-    _: This,
-    provider: *const Provider,
-    prefix: *const c_char,
-    context: *mut c_void,
-    callback: Option<ContainerCallback>,
-) -> HRESULT {
-    let (Some(p), Some(callback)) = (get(provider), callback) else {
-        return E_INVALIDARG;
-    };
-    let prefix = text(prefix).unwrap_or_default();
-    report(&p.root, |n| n.starts_with(&prefix), context, callback);
-    S_OK
-}
-
 /// The container exists once an update to it is submitted.
 extern "system" fn create_container(
     _: This,
@@ -796,15 +762,6 @@ extern "system" fn create_container(
 }
 extern "system" fn close_container(_: This, container: *mut Container) {
     take(container);
-}
-
-extern "system" fn enumerate_all_blobs(
-    this: This,
-    container: *const Container,
-    context: *mut c_void,
-    callback: Option<BlobCallback>,
-) -> HRESULT {
-    enumerate_blobs(this, container, std::ptr::null(), context, callback)
 }
 
 extern "system" fn enumerate_blobs(
@@ -974,10 +931,6 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     }
 }
 
-extern "system" fn submit(_: This, update: *const Update) -> HRESULT {
-    get(update).map_or(E_INVALIDARG, Update::submit)
-}
-
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
     let hr = get(update).map_or(E_INVALIDARG, Update::submit);
     xasync::finished(block, (&raw const SUBMIT).cast(), hr)
@@ -991,22 +944,22 @@ static VTABLE: Methods<30> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
-    initialize as *const (),           // 0x18 initialize (blocking)
+    missing::<3> as *const (),         // 0x18 initialize (blocking)
     initialize_async as *const (),     // 0x20
     initialize_result as *const (),    // 0x28
     close_provider as *const (),       // 0x30
-    remaining_quota as *const (),      // 0x38 remaining quota (blocking)
+    missing::<7> as *const (),         // 0x38 remaining quota (blocking)
     quota_async as *const (),          // 0x40
     quota_result as *const (),         // 0x48
-    delete_container as *const (),     // 0x50 delete (blocking)
+    missing::<10> as *const (),        // 0x50 delete (blocking)
     delete_async as *const (),         // 0x58
     delete_result as *const (),        // 0x60
     container_info as *const (),       // 0x68
     enumerate_containers as *const (), // 0x70
-    enumerate_containers_by_name as *const (), // 0x78 by name prefix
+    missing::<15> as *const (),        // 0x78 by name prefix
     create_container as *const (),     // 0x80
     close_container as *const (),      // 0x88
-    enumerate_all_blobs as *const (),  // 0x90 all blob info
+    missing::<18> as *const (),        // 0x90 all blob info
     enumerate_blobs as *const (),      // 0x98 by name prefix
     read_blobs as *const (),           // 0xa0
     read_async as *const (),           // 0xa8
@@ -1015,7 +968,7 @@ static VTABLE: Methods<30> = Methods([
     close_update as *const (),         // 0xc0
     write_blob as *const (),           // 0xc8
     delete_blob as *const (),          // 0xd0
-    submit as *const (),               // 0xd8 submit (blocking)
+    missing::<27> as *const (),        // 0xd8 submit (blocking)
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
 ]);
@@ -1087,37 +1040,6 @@ mod tests {
         Some((display, blobs.into_iter().map(text).collect()))
     }
 
-    /// A file of an older version held by another program (a virus scanner,
-    /// a backup copy in progress) keeps that version from being removed.
-    /// The saves after it must not fail for that: the newest version is the
-    /// container whatever is left below it, and what is left goes at a
-    /// later save.
-    #[test]
-    fn an_older_version_that_cannot_be_removed_does_not_fail_the_saves_after_it() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let root = tempfile::tempdir().unwrap();
-        let dir = container_dir(root.path(), "Slot");
-        let versions = || {
-            let entries = std::fs::read_dir(&dir).unwrap().flatten();
-            entries.filter(|e| e.file_name().to_string_lossy().starts_with('v')).count()
-        };
-        assert_eq!(update(root.path(), "one", &[("a", Some("first a"))]), S_OK);
-        let first = current(&dir).unwrap().unwrap();
-        // Opened with no sharing: nobody else can delete it while it is held.
-        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(first.blob(0)).unwrap();
-        // Blob `a` is written anew each time, so no version shares the held file.
-        assert_eq!(update(root.path(), "two", &[("a", Some("second a"))]), S_OK);
-        assert_eq!(state(root.path()), Some(("two".into(), vec![("a".into(), "second a".into())])));
-        assert_eq!(update(root.path(), "three", &[("a", Some("third a"))]), S_OK);
-        assert_eq!(state(root.path()), Some(("three".into(), vec![("a".into(), "third a".into())])));
-        assert!(first.blob(0).exists(), "the held file is still there");
-        // Let go of: the next looks at the container remove what was left.
-        drop(held);
-        assert_eq!(update(root.path(), "four", &[("a", Some("fourth a"))]), S_OK);
-        assert_eq!(state(root.path()), Some(("four".into(), vec![("a".into(), "fourth a".into())])));
-        assert_eq!(versions(), 1);
-    }
-
     fn old_state() -> Option<(String, Vec<(String, String)>)> {
         Some(("one".into(), vec![("a".into(), "old a".into()), ("b".into(), "old b".into())]))
     }
@@ -1183,6 +1105,37 @@ mod tests {
             }
             assert!(seen.0 > 0 && seen.1 > 1, "{op}: {seen:?}");
         }
+    }
+
+    /// A kept blob that cannot be hard-linked (NTFS allows 1024 links to a
+    /// file) is copied into the new version with its exact bytes.
+    #[cfg(windows)]
+    #[test]
+    fn a_kept_blob_past_the_link_limit_is_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let links = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(
+            update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]),
+            S_OK
+        );
+        const NTFS: &str = "the temp folder must be on NTFS, which allows 1024 links to a file";
+        let old_b = container_dir(root, "Slot").join("v1").join("1");
+        for i in 0..1023 {
+            std::fs::hard_link(&old_b, links.path().join(i.to_string())).expect(NTFS);
+        }
+        let full = std::fs::hard_link(&old_b, links.path().join("full")).expect_err(NTFS);
+        assert_eq!(full.kind(), std::io::ErrorKind::TooManyLinks, "{NTFS}");
+
+        assert_eq!(update(root, "two", &[("a", Some("new a"))]), S_OK);
+
+        let new = (
+            "two".into(),
+            vec![("a".into(), "new a".into()), ("b".into(), "old b".into())],
+        );
+        assert_eq!(state(root), Some(new));
+        assert!(!old_b.exists());
+        assert_eq!(std::fs::read(links.path().join("0")).unwrap(), b"old b");
     }
 
     #[test]
@@ -1256,7 +1209,7 @@ mod tests {
             ]
         );
         let v = current_named(&c.dir, "Player").unwrap().unwrap();
-        assert_eq!((v.number, v.display.as_str()), (1, "Chapter 1"));
+        assert_eq!((v.dir.file_name(), v.display.as_str()), (Some("v1".as_ref()), "Chapter 1"));
     }
 
     /// An empty configuration id names none. As a folder name it would be
@@ -1469,98 +1422,71 @@ mod tests {
         close_provider(this, provider);
     }
 
+    /// Only `v<N>` as `commit` writes it is a version: `v01` and the like
+    /// are neither read, counted nor removed (#870).
     #[test]
-    fn blocking_api_methods_work() {
-        let this: This = &OBJECT;
-        let saves = tempfile::tempdir().unwrap();
-        runtime::set_title(runtime::Title {
-            id: 0x7952987A,
-            storage: saves.path().join("storage"),
-            storage_bytes: 2048 << 20,
-            ..Default::default()
-        });
-
-        // Slot 0x18: initialize (blocking)
-        type Init = extern "system" fn(This, *const c_void, *const c_char, bool, *mut *mut Provider) -> HRESULT;
-        let init = method::<Init>(&OBJECT, 0x18);
-        let mut provider = std::ptr::null_mut();
-        assert_eq!(init(this, std::ptr::null(), c"scid".as_ptr(), false, &mut provider), S_OK);
-        assert!(!provider.is_null());
-
-        // Slot 0x38: remaining quota (blocking)
-        type Quota = extern "system" fn(This, *const Provider, *mut i64) -> HRESULT;
-        let quota = method::<Quota>(&OBJECT, 0x38);
-        let mut remaining = 0i64;
-        assert_eq!(quota(this, provider, &mut remaining), S_OK);
-        assert_eq!(remaining, QUOTA as i64);
-
-        // Slot 0x80: create container
-        type Create = extern "system" fn(This, *const Provider, *const c_char, *mut *mut Container) -> HRESULT;
-        let create = method::<Create>(&OBJECT, 0x80);
-        let mut container = std::ptr::null_mut();
-        assert_eq!(create(this, provider, c"profile_settings".as_ptr(), &mut container), S_OK);
-        assert!(!container.is_null());
-
-        // Slot 0xb8: create update
-        type Update_ = extern "system" fn(This, *const Container, *const c_char, *mut *mut Update) -> HRESULT;
-        let mut update = std::ptr::null_mut();
-        assert_eq!(method::<Update_>(&OBJECT, 0xb8)(this, container, c"Settings".as_ptr(), &mut update), S_OK);
-
-        // Slot 0xc8: write blob
-        type Write = extern "system" fn(This, *mut Update, *const c_char, *const u8, usize) -> HRESULT;
-        let write = method::<Write>(&OBJECT, 0xc8);
-        let dummy_data = b"<Settings><graphics width=\"1920\" height=\"1080\"/></Settings>";
-        assert_eq!(write(this, update, c"settings.xml".as_ptr(), dummy_data.as_ptr(), dummy_data.len()), S_OK);
-
-        // Slot 0xd8: submit (blocking)
-        type Submit = extern "system" fn(This, *const Update) -> HRESULT;
-        let submit = method::<Submit>(&OBJECT, 0xd8);
-        assert_eq!(submit(this, update), S_OK);
-        close_update(this, update);
-
-        // Slot 0x78: enumerate containers by name prefix
-        type EnumByName = extern "system" fn(This, *const Provider, *const c_char, *mut c_void, Option<ContainerCallback>) -> HRESULT;
-        let enum_by_name = method::<EnumByName>(&OBJECT, 0x78);
-        let mut found_containers: Vec<String> = Vec::new();
-        extern "system" fn container_cb(info: *const ContainerInfo, ctx: *mut c_void) -> bool {
-            let (info, out) = unsafe { (&*info, &mut *ctx.cast::<Vec<String>>()) };
-            out.push(text(info.name).unwrap());
-            true
+    fn a_noncanonical_folder_does_not_remove_a_committed_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
+        let slot = container_dir(root, "Slot");
+        for stray in ["v01", "v001", "v+1", "v0", "v02"] {
+            std::fs::create_dir(slot.join(stray)).unwrap();
         }
-        assert_eq!(enum_by_name(this, provider, c"profile".as_ptr(), (&raw mut found_containers).cast(), Some(container_cb)), S_OK);
-        assert_eq!(found_containers, ["profile_settings"]);
-
-        // Slot 0x90: enumerate all blobs
-        type EnumAllBlobs = extern "system" fn(This, *const Container, *mut c_void, Option<BlobCallback>) -> HRESULT;
-        let enum_all_blobs = method::<EnumAllBlobs>(&OBJECT, 0x90);
-        let mut found_blobs: Vec<(String, u32)> = Vec::new();
-        extern "system" fn blob_cb(info: *const BlobInfo, ctx: *mut c_void) -> bool {
-            let (info, out) = unsafe { (&*info, &mut *ctx.cast::<Vec<(String, u32)>>()) };
-            out.push((text(info.name).unwrap(), info.size));
-            true
+        assert_eq!(state(root), old_state());
+        assert!(slot.join("v1").is_dir());
+        for stray in ["v01", "v001", "v+1", "v0", "v02"] {
+            assert!(slot.join(stray).exists(), "{stray} was removed");
         }
-        assert_eq!(enum_all_blobs(this, container, (&raw mut found_blobs).cast(), Some(blob_cb)), S_OK);
-        assert_eq!(found_blobs, [("settings.xml".into(), dummy_data.len() as u32)]);
+    }
 
-        // Slot 0xa0: read blobs
-        type ReadBlobs = extern "system" fn(This, *const Container, *const *const c_char, *mut u32, usize, *mut u8) -> HRESULT;
-        let read_blobs_fn = method::<ReadBlobs>(&OBJECT, 0xa0);
-        let wanted = [c"settings.xml".as_ptr()];
-        let mut count = 1u32;
-        let mut read_buf = vec![0u8; 1024];
-        assert_eq!(read_blobs_fn(this, container, wanted.as_ptr(), &mut count, read_buf.len(), read_buf.as_mut_ptr()), S_OK);
-        assert_eq!(count, 1);
+    /// A newer version folder that does not read (an empty folder, a file,
+    /// a broken manifest) neither hides the committed save, nor removes it,
+    /// nor blocks the next update, which goes above it.
+    #[test]
+    fn an_unreadable_newer_version_does_not_cost_the_save() {
+        type Make = fn(&Path);
+        let strays: [(&str, Make); 3] = [
+            ("empty folder", |p| std::fs::create_dir(p).unwrap()),
+            ("file", |p| std::fs::write(p, b"not a version").unwrap()),
+            ("broken manifest", |p| {
+                std::fs::create_dir(p).unwrap();
+                std::fs::write(p.join(MANIFEST), [9, 0, 0, 0, b'x']).unwrap();
+            }),
+        ];
+        for (what, make) in strays {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            assert_eq!(update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
+            let slot = container_dir(root, "Slot");
+            make(&slot.join("v2"));
 
-        // Slot 0x50: delete container (blocking)
-        type DelContainer = extern "system" fn(This, *const Provider, *const c_char) -> HRESULT;
-        let del = method::<DelContainer>(&OBJECT, 0x50);
-        assert_eq!(del(this, provider, c"profile_settings".as_ptr()), S_OK);
+            assert_eq!(state(root), old_state(), "{what}: read");
+            assert!(slot.join("v1").is_dir(), "{what}: v1 was removed");
 
-        found_containers.clear();
-        assert_eq!(enum_by_name(this, provider, c"profile".as_ptr(), (&raw mut found_containers).cast(), Some(container_cb)), S_OK);
-        assert!(found_containers.is_empty());
+            assert_eq!(update(root, "two", &[("a", Some("new a"))]), S_OK, "{what}: update");
+            let blobs = vec![("a".into(), "new a".into()), ("b".into(), "old b".into())];
+            let after = Some(("two".into(), blobs));
+            assert_eq!(state(root), after, "{what}: after the update");
+            assert!(slot.join("v3").is_dir(), "{what}: the update did not go above v2");
+            // Read again: the new version stays the container.
+            assert_eq!(state(root), after, "{what}: second read");
+        }
+    }
 
-        close_container(this, container);
-        close_provider(this, provider);
+    /// With no readable version at all, reads and updates fail and nothing
+    /// is removed.
+    #[test]
+    fn no_readable_version_is_refused_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(update(root, "one", &[("a", Some("old a"))]), S_OK);
+        let slot = container_dir(root, "Slot");
+        std::fs::write(slot.join("v1").join(MANIFEST), [1, 2, 3]).unwrap();
+        let c = Provider { root: root.into() }.container("Slot");
+        assert_eq!(read(&c, None).err(), Some(NO_ACCESS));
+        assert_eq!(update(root, "two", &[("a", Some("new a"))]), NO_ACCESS);
+        assert!(slot.join("v1").join("0").is_file());
+        assert!(!slot.join("v2").exists());
     }
 }
