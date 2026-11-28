@@ -1692,11 +1692,102 @@ pub(crate) fn wide_back() -> bool {
 
 type Job = Box<dyn FnOnce() + Send>;
 
+/// How many worker threads [`wide`] keeps (`VICTORY_WIDE_WORKERS`, clamped
+/// `2..=16`; defaults to half logical processors, clamped `2..=8`).
+pub(crate) fn wide_worker_count() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_WIDE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(2, 16))
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).max(2)).clamp(2, 8)
+            })
+    })
+}
+
+/// Raises the current helper thread to `THREAD_PRIORITY_ABOVE_NORMAL` when
+/// `VICTORY_HELPER_PRIORITY` is not `"0"` (default on), keeping submission,
+/// descriptor-sync, relay, and `wide` workers ahead of busy title threads.
+#[cfg(windows)]
+pub(crate) fn raise_helper_priority(what: &str) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_PRIORITY").is_none_or(|v| v != "0")) {
+        return;
+    }
+    // SAFETY: setting priority on our own current thread handle.
+    let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+    if ok == 0 {
+        tracing::warn!(what, error = %std::io::Error::last_os_error(), "could not raise helper thread priority");
+    } else {
+        tracing::debug!(what, "helper thread raised to ABOVE_NORMAL (VICTORY_HELPER_PRIORITY)");
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn raise_helper_priority(_what: &str) {}
+
+/// `VICTORY_PASSES_HOT` (microseconds, `0` by default): while a submission is
+/// prepared ([`hot`]), wakes `wide` workers at submission start and lets idle
+/// workers briefly yield before sleeping on the condvar.
+pub(crate) fn passes_hot_us() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_PASSES_HOT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    })
+}
+
+fn hot_now_us() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
+/// Guard keeping `wide` helpers woken during submission preparation.
+pub(crate) struct Hot(bool);
+
+pub(crate) fn hot() -> Hot {
+    if passes_hot_us() == 0 {
+        return Hot(false);
+    }
+    let workers = workers();
+    workers.busy_at.store(hot_now_us(), Ordering::Relaxed);
+    if workers.hot.fetch_add(1, Ordering::AcqRel) == 0 {
+        let _queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        workers.more.notify_all();
+    }
+    Hot(true)
+}
+
+impl Drop for Hot {
+    fn drop(&mut self) {
+        if self.0 {
+            workers().hot.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+#[inline]
+fn stay_awake(workers: &Workers) -> bool {
+    let most = passes_hot_us();
+    most != 0
+        && workers.hot.load(Ordering::Acquire) > 0
+        && hot_now_us().saturating_sub(workers.busy_at.load(Ordering::Relaxed)) < most
+}
+
 /// Threads kept for [`wide`]: what they are to do, and the word that there
 /// is something.
 struct Workers {
     jobs: Mutex<std::collections::VecDeque<Job>>,
     more: std::sync::Condvar,
+    hot: std::sync::atomic::AtomicUsize,
+    busy_at: std::sync::atomic::AtomicU64,
 }
 
 fn workers() -> &'static Workers {
@@ -1705,16 +1796,18 @@ fn workers() -> &'static Workers {
     let workers = WORKERS.get_or_init(|| Workers {
         jobs: Mutex::new(std::collections::VecDeque::new()),
         more: std::sync::Condvar::new(),
+        hot: std::sync::atomic::AtomicUsize::new(0),
+        busy_at: std::sync::atomic::AtomicU64::new(0),
     });
     STARTED.call_once(|| {
-        let n = std::env::var("VICTORY_WIDE_WORKERS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or_else(|| {
-                std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).max(2)).clamp(2, 8)
-            });
+        let n = wide_worker_count();
         for i in 0..n {
-            let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
+            let name = format!("victory-wide-{i}");
+            let thread_name = name.clone();
+            let _ = std::thread::Builder::new().name(name).spawn(move || {
+                #[cfg(windows)]
+                crate::framelog::keep_on_fast_cores(&thread_name);
+                raise_helper_priority(&thread_name);
                 let workers = WORKERS.get().expect("made above");
                 loop {
                     let job = {
@@ -1723,10 +1816,19 @@ fn workers() -> &'static Workers {
                             if let Some(job) = jobs.pop_front() {
                                 break job;
                             }
+                            if stay_awake(workers) {
+                                drop(jobs);
+                                std::thread::yield_now();
+                                jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                                continue;
+                            }
                             jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
                         }
                     };
                     job();
+                    if passes_hot_us() != 0 {
+                        workers.busy_at.store(hot_now_us(), Ordering::Relaxed);
+                    }
                 }
             });
         }
@@ -1747,7 +1849,7 @@ fn wide(jobs: Vec<Job>) {
     let workers = workers();
     let count = jobs.len();
     let local = Arc::new(Mutex::new(std::collections::VecDeque::from(jobs)));
-    let helpers = (count - 1).min(8);
+    let helpers = (count - 1).min(wide_worker_count());
     let left = Arc::new((Mutex::new(helpers), std::sync::Condvar::new()));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());

@@ -2760,7 +2760,7 @@ impl HostHeap {
                 .collect();
             let sampler = self.sampler;
             let made_results: Vec<(u32, u64, Option<ID3D12Resource>)> = if deduped.len() >= 32 {
-                let workers = 6usize.min(deduped.len().div_ceil(16));
+                let workers = crate::shadow::wide_worker_count().min(deduped.len().div_ceil(16));
                 let chunk_len = deduped.len().div_ceil(workers);
                 let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(deduped.len())));
                 let mut jobs: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(workers);
@@ -2817,11 +2817,13 @@ impl HostHeap {
             return Vec::new();
         }
         // Phase 1: resolve all records under one shared `views_read()` lock.
+        let mut oob_skipped: Vec<(u32, [u32; 3], Option<u32>, MirrorBufferOut)> = Vec::new();
         let resolved: Vec<(u32, u64, [u32; 3], Option<u32>, u64, Option<View>)> = {
             let views = views_read();
             let mut out = Vec::with_capacity(items.len());
             for &(index, handle, record, entry) in items {
                 if index >= self.count {
+                    oob_skipped.push((index, record, entry, MirrorBufferOut::Skip));
                     continue;
                 }
                 let [tag, i, generation] = record;
@@ -2835,7 +2837,9 @@ impl HostHeap {
         // Phase 2: hold `self.made` exclusively while dispatching D3D12 Create*View + shadow::find
         // across worker threads for all buffer views, and batching secondary mutex updates.
         let mut made = locked(&self.made, 4);
-        let mut results: Vec<(u32, [u32; 3], Option<u32>, MirrorBufferOut)> = Vec::with_capacity(resolved.len());
+        let mut results: Vec<(u32, [u32; 3], Option<u32>, MirrorBufferOut)> =
+            Vec::with_capacity(resolved.len() + oob_skipped.len());
+        results.extend(oob_skipped);
         // (index, cpu_ptr, record, entry, key, view, needs_make)
         let mut par_buffers: Vec<(u32, usize, [u32; 3], Option<u32>, u64, View, bool)> = Vec::new();
         let mut cleared_slots: Vec<u32> = Vec::new();
@@ -2955,7 +2959,7 @@ impl HostHeap {
 
         let computed: Vec<(u32, [u32; 3], Option<u32>, u64, Option<Option<ID3D12Resource>>, MirrorBufferOut)> =
             if par_buffers.len() >= 32 {
-                let workers = 6usize.min(par_buffers.len().div_ceil(16));
+                let workers = crate::shadow::wide_worker_count().min(par_buffers.len().div_ceil(16));
                 let chunk_len = par_buffers.len().div_ceil(workers);
                 let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(par_buffers.len())));
                 let mut jobs: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(workers);

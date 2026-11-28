@@ -4853,6 +4853,7 @@ fn late_helper() {
         return;
     };
     crate::framelog::keep_on_fast_cores("victory-late-wait");
+    crate::shadow::raise_helper_priority("victory-late-wait");
     // SAFETY: a plain event of our own.
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
         tracing::warn!("no event for the thread that settles submissions sent ahead");
@@ -4974,6 +4975,7 @@ fn relay_worker() {
         return;
     };
     crate::framelog::keep_on_fast_cores("victory-relay");
+    crate::shadow::raise_helper_priority("victory-relay");
     // SAFETY: a plain event of our own.
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
         fail(format_args!("no event for the thread that lands submissions sent ahead (VICTORY_RELAY=1)"));
@@ -6010,7 +6012,7 @@ impl Host {
             temp_sources.push(Some(srcs));
         }
         if total_copy_bytes >= (128 << 10) || copy_jobs.len() >= 32 {
-            let workers = 6usize.min(copy_jobs.len());
+            let workers = crate::shadow::wide_worker_count().min(copy_jobs.len());
             let total_weight: usize = copy_jobs.iter().map(|&(_, _, len)| len + 1024).sum();
             let target_per = total_weight.div_ceil(workers);
             let mut jobs: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(workers);
@@ -7409,6 +7411,7 @@ impl Host {
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
+        let hot_workers = crate::shadow::hot();
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let lock = (started - called).as_micros() as u64;
@@ -7583,6 +7586,7 @@ impl Host {
             lists.push(Some(check));
         }
         prep_part(4, part);
+        drop(hot_workers);
         let prepared = std::time::Instant::now();
         if late {
             *submitted += 1;
@@ -9844,7 +9848,7 @@ impl Batch {
         }
         let started = std::time::Instant::now();
         if bytes >= (128 << 10) || fills.len() >= 64 {
-            let workers = 6usize.min(fills.len());
+            let workers = crate::shadow::wide_worker_count().min(fills.len());
             let total_weight: usize = fills.iter().map(|&(_, _, len)| len + 512).sum();
             let target_per = total_weight.div_ceil(workers);
             let mut jobs: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(workers);

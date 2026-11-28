@@ -536,7 +536,11 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if (this as usize) < 0x10000 {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    let p = pipeline(this);
+    if skipped_shader(p).is_some() {
+        return None;
+    }
+    make::ready(&p.host)
 }
 
 /// As [`host_pipeline`], for a draw into render target and depth views of
@@ -550,7 +554,11 @@ pub(crate) fn host_pipeline_for<'a>(this: This, bound: &host::TargetFormats) -> 
     if (this as usize) < 0x10000 {
         return None;
     }
-    let p = &pipeline(this).host;
+    let pipe = pipeline(this);
+    if skipped_shader(pipe).is_some() {
+        return None;
+    }
+    let p = &pipe.host;
     if p.formats != *bound && host::formats_differ(&p.formats, bound) {
         return make::for_formats(p, bound);
     }
@@ -569,45 +577,71 @@ pub(crate) fn making() -> u64 {
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics.
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 fn parse_skip_hashes(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|hash| !hash.is_empty())
-        .filter_map(|hash| {
-            if hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                Some(hash.to_ascii_lowercase())
-            } else {
-                tracing::warn!(
-                    hash,
-                    "VICTORY_SKIP_PIPELINES expects 16-digit shader hashes"
-                );
-                None
+    let mut out = Vec::new();
+    for hash in value.split(',').map(str::trim).filter(|hash| !hash.is_empty()) {
+        if hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            let lower = hash.to_ascii_lowercase();
+            if !out.contains(&lower) {
+                out.push(lower);
             }
-        })
-        .collect()
+        } else {
+            tracing::warn!(
+                hash,
+                "VICTORY_LEAVE_OUT / VICTORY_DENY_PIPELINES / VICTORY_SKIP_PIPELINES expects 16-digit shader hashes"
+            );
+        }
+    }
+    out
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
-fn skipped_shader(p: &Pipeline) -> Option<&str> {
+#[cfg(windows)]
+fn skipped_hashes() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
-        let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
-    });
+    HASHES.get_or_init(|| {
+        let mut combined = String::new();
+        for name in ["VICTORY_LEAVE_OUT", "VICTORY_DENY_PIPELINES", "VICTORY_SKIP_PIPELINES"] {
+            if let Ok(value) = std::env::var(name)
+                && !value.trim().is_empty()
+            {
+                if !combined.is_empty() {
+                    combined.push(',');
+                }
+                combined.push_str(&value);
+            }
+        }
+        let parsed = parse_skip_hashes(&combined);
+        if !parsed.is_empty() {
+            tracing::info!(
+                hashes = ?parsed,
+                "leaving out pipelines by shader hash (VICTORY_LEAVE_OUT / VICTORY_DENY_PIPELINES / VICTORY_SKIP_PIPELINES)"
+            );
+        }
+        parsed
+    })
+}
+
+#[cfg(windows)]
+fn shaders_skipped(shaders: &[Arc<Shader>]) -> Option<&str> {
+    let hashes = skipped_hashes();
     if hashes.is_empty() {
         return None;
     }
-    p.shaders
+    shaders
         .iter()
-        .find(|shader| hashes.contains(&shader.hash))
+        .find(|shader| hashes.iter().any(|h| h == &shader.hash))
         .map(|shader| shader.hash.as_str())
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
+fn skipped_shader(p: &Pipeline) -> Option<&str> {
+    shaders_skipped(&p.shaders)
+}
+
+#[cfg(windows)]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(pipeline(this)).is_some()
+    (this as usize) >= 0x10000 && skipped_shader(pipeline(this)).is_some()
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -667,7 +701,9 @@ fn hand_out(
     #[cfg(windows)]
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
-    make::early(&host);
+    if shaders_skipped(&shaders).is_none() {
+        make::early(&host);
+    }
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
@@ -909,12 +945,12 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
         assert!(super::parse_skip_hashes(" , ").is_empty());
         assert_eq!(
-            super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677,"),
+            super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677, 0123456789abcdef,"),
             ["0123456789abcdef", "0011223344556677"]
         );
     }
