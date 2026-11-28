@@ -120,7 +120,15 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    static LOW_RAM: OnceLock<bool> = OnceLock::new();
+    let low = *LOW_RAM.get_or_init(|| std::env::var_os("VICTORY_LOW_RAM").is_some_and(|v| v == "1"));
+    if on_card() {
+        256 << 20
+    } else if low {
+        192 << 20
+    } else {
+        768 << 20
+    }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through

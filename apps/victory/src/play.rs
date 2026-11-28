@@ -55,7 +55,8 @@ const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_
 const SETTINGS: &[(&str, &str)] = &[
     // Submission and copy machinery
     ("VICTORY_THIN", "1"),
-    ("VICTORY_JOIN_PARTS", "8"),
+    ("VICTORY_JOIN_PARTS", "16"),
+    ("VICTORY_JOIN_LISTS", "96"),
     ("VICTORY_RELAY", "2"),
     ("VICTORY_RELAY_COPY", "1"),
     ("VICTORY_WIDE_BACK", "1"),
@@ -115,11 +116,12 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_ALLOCATOR_TRIM_S", "20"),
     ("VICTORY_BUDGET_PACK", "1"),
     ("VICTORY_SLOT_EVICT", "1"),
-    ("VICTORY_SLOT_EVICT_PERCENT", "86"),
-    ("VICTORY_SLOT_EVICT_LOW_PERCENT", "78"),
+    ("VICTORY_SLOT_EVICT_PERCENT", "82"),
+    ("VICTORY_SLOT_EVICT_LOW_PERCENT", "74"),
     ("VICTORY_DSTORAGE_STAGING_MB", "128"),
     ("VICTORY_DSTORAGE_WORKERS", "4"),
     ("VICTORY_PIPELINE_WORKERS", "3"),
+    ("VICTORY_PIPELINE_WAIT_MS", "50"),
 ];
 
 /// Path settings a start keeps from its surroundings; every other

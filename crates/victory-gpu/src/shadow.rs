@@ -1769,28 +1769,48 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     wide(jobs);
 }
 
-/// Calls `work` with every number under `n`, on the kept threads and on
-/// this one, the next number to whichever is free: for thousands of small
-/// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
-pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+/// Calls `work` over contiguous chunks covering `0..n` on the kept threads and
+/// on this one, dynamically claiming chunks so thousands of small items do not
+/// bounce a single atomic counter across CPU cores.
+pub(crate) fn wide_chunks(n: usize, work: impl Fn(std::ops::Range<usize>) + Send + Sync + 'static) {
+    if n == 0 {
+        return;
+    }
+    let threads = (wide_threads() + 1).min(n);
+    if threads < 2 {
+        work(0..n);
+        return;
+    }
+    let chunk = (n / (threads * 8)).clamp(1, 32);
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
-    let threads = (wide_threads() + 1).min(n);
     let jobs = (0..threads)
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
             Box::new(move || {
                 loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
+                    let start = next.fetch_add(chunk, Ordering::Relaxed);
+                    if start >= n {
                         break;
                     }
-                    work(i);
+                    let end = start.saturating_add(chunk).min(n);
+                    work(start..end);
                 }
             }) as Job
         })
         .collect();
     wide(jobs);
+}
+
+/// Calls `work` with every number under `n`, on the kept threads and on
+/// this one, the next chunk to whichever is free: for thousands of small
+/// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
+pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    wide_chunks(n, move |range| {
+        for i in range {
+            work(i);
+        }
+    });
 }
 
 /// About this many bytes to a piece of work for [`wide`].
